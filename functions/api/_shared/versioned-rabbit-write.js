@@ -9,12 +9,14 @@ import {
 import { decodeRabbitId, encodeRabbitId } from "../../../rabbit-typed-id.js";
 import { validateTypedRelationshipId } from "../../../breeding-litter-contracts.js";
 import { inheritKitRecord, kitLinkFields, kitSnapshotFields } from "./kit-relationship.js";
+import { HISTORICAL_RABBIT_DATE_FIELDS, isHistoricalRabbitIsoDate } from "../../../controlled-import-plan.js";
 
 const WRITE_ROLES = new Set(["owner", "admin", "editor"]);
 const ALLOWED_ROLES = new Set([...WRITE_ROLES, "viewer"]);
 const MAX_REQUEST_BYTES = 300 * 1024;
 const parentRoles = { Father: "buck", Mother: "doe" };
 export const PHOTO_GALLERY_FIELD = "cloudPhotoGalleryV1";
+const importFields = ["importProvenance", "importHistoricalFields"];
 
 const reply = (body, status = 200) =>
   Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
@@ -133,7 +135,7 @@ async function requestBody(request, mode) {
   let record;
   try {
     record = validateRabbitRecord(body.record);
-    if (creating && Object.hasOwn(record, PHOTO_GALLERY_FIELD)) throw new TypeError();
+    if (creating && [PHOTO_GALLERY_FIELD, ...importFields].some(field => Object.hasOwn(record, field))) throw new TypeError();
     if (mode === "create-kit") validateTypedRelationshipId(body.litterTypedId, "litterTypedId");
     if (creating && kitLinkFields.some(field => Object.hasOwn(record, field))) throw new TypeError();
     if (Object.hasOwn(body, "parentChanges")) {
@@ -401,10 +403,17 @@ export async function handleVersionedRabbitWrite({ request, env }, mode) {
 
     const timestamp = new Date().toISOString();
     if (mode === "update") {
-      if (Object.hasOwn(previous.record, PHOTO_GALLERY_FIELD)) {
-        input.record[PHOTO_GALLERY_FIELD] = previous.record[PHOTO_GALLERY_FIELD];
-      } else {
-        delete input.record[PHOTO_GALLERY_FIELD];
+      for (const field of [PHOTO_GALLERY_FIELD, ...importFields]) {
+        if (Object.hasOwn(previous.record, field)) input.record[field] = previous.record[field];
+        else delete input.record[field];
+      }
+      if (previous.record.importProvenance?.jobId && Object.hasOwn(previous.record, "importHistoricalFields")) {
+        for (const field of HISTORICAL_RABBIT_DATE_FIELDS) {
+          const value = input.record[field];
+          if (value !== previous.record[field] && value !== undefined && value !== "" && !isHistoricalRabbitIsoDate(value)) {
+            return reply({ error: "Historical profile dates must be valid ISO calendar dates" }, 400);
+          }
+        }
       }
       const immutable = Object.hasOwn(previous.record, "litterTypedId") ? kitSnapshotFields : kitLinkFields;
       if (immutable.some(field => !Object.is(input.record[field], previous.record[field]))) {

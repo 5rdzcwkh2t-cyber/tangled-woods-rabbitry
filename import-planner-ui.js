@@ -76,11 +76,11 @@ function recordDetails(row, actions) {
       for (const [key, value] of Object.entries(row.unmapped)) {
         unmapped.append(create("dt", key), create("dd", readableValue(value)));
       }
-      details.append(create("h4", "Unmapped source fields retained for review"), unmapped);
+      details.append(create("h4", "Preserved nonfinancial source fields"), unmapped);
     }
     if (row.historicalLitter) {
       details.append(create("h4", "Historical litter"),
-        create("p", "Preserve this litter and its recorded parent snapshots without creating a breeding. Cloud creation requires future historical-litter support."));
+        create("p", "Eligible historical litters retain recorded parent snapshots without creating a breeding."));
     }
     if (row.dateFields?.length) {
       const dates = create("details");

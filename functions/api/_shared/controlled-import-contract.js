@@ -1,4 +1,5 @@
-import { APPROVAL, MAX_IMPORT_ITEMS, importSha } from "../../../controlled-import-plan.js";
+import { APPROVAL, HISTORICAL_RABBIT_DATE_FIELDS, MAX_IMPORT_ITEMS, archivesHistoricalRabbit, importSha,
+  isHistoricalRabbitIsoDate as isDate } from "../../../controlled-import-plan.js";
 import { isFinancialImportField } from "../../../import-financial-fields.js";
 import { deriveRabbitProjections, validateRabbitRecord } from "../../../rabbit-record-contract.js";
 import { encodeRabbitId } from "../../../rabbit-typed-id.js";
@@ -13,11 +14,6 @@ const sourceSystems = new Set(["application-json", "everbreed-rabbits", "everbre
 const rabbitFields = ["Name", "Sex", "DoB", "Prefix", "Tattoo", "Breed", "Color", "Father", "Mother",
   "Status", "Notes", "Weight", "Bio", "WeanedDate", "weightHistory", "kitMilestones", "kitStatus",
   "Acquired", "Status Date", "Archived"];
-const isDate = value => {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000-")) return false;
-  const date = new Date(value + "T00:00:00Z");
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
-};
 function nonfinancial(value) {
   if (typeof value === "number" && (Object.is(value, -0) || Number.isInteger(value) && !Number.isSafeInteger(value))) fail();
   if (Array.isArray(value)) value.forEach(nonfinancial);
@@ -26,16 +22,33 @@ function nonfinancial(value) {
     nonfinancial(child);
   }
 }
-function rabbitRecord(input) {
+function rabbitRecord(input, historicalFields) {
   shape(input, rabbitFields);
   const record = validateRabbitRecord(input);
   const p = deriveRabbitProjections(record);
   if (!p.name || !["doe", "buck"].includes(p.sex)) fail();
   if (Object.hasOwn(record, "Archived") && typeof record.Archived !== "boolean") fail();
-  if (["sold", "deceased", "dead", "died", "culled"].includes(String(record.Status || "").trim().toLowerCase()) &&
-      record.Archived !== true) fail();
-  for (const field of ["DoB", "WeanedDate", "Acquired", "Status Date"]) {
+  if (archivesHistoricalRabbit(record.Status) && record.Archived !== true) fail();
+  if (Object.hasOwn(historicalFields, "originalStatus") &&
+      (typeof historicalFields.originalStatus !== "string" || historicalFields.originalStatus !== record.Status)) fail();
+  if (Object.hasOwn(historicalFields, "parentNames")) {
+    shape(historicalFields.parentNames, ["Father", "Mother"]);
+    if (Object.entries(historicalFields.parentNames).some(([key, name]) => typeof name !== "string" || record[key] !== name)) fail();
+  }
+  for (const field of HISTORICAL_RABBIT_DATE_FIELDS) {
     if (Object.hasOwn(record, field) && record[field] !== "" && !isDate(record[field])) fail();
+  }
+  if (Object.hasOwn(historicalFields, "dateReview")) {
+    if (!Array.isArray(historicalFields.dateReview)) fail();
+    const seen = new Set();
+    for (const date of historicalFields.dateReview) {
+      if (!object(date) || typeof date.field !== "string" || seen.has(date.field)) fail();
+      seen.add(date.field);
+      if (!HISTORICAL_RABBIT_DATE_FIELDS.includes(date.field)) continue;
+      if (date.original !== null && typeof date.original !== "string") fail();
+      if (date.proposed === null ? Object.hasOwn(record, date.field) && record[date.field] !== "" :
+          !isDate(date.proposed) || record[date.field] !== date.proposed) fail();
+    }
   }
   if (Object.hasOwn(record, "weightHistory")) {
     if (!Array.isArray(record.weightHistory) || record.weightHistory.length > 500) fail();
@@ -83,7 +96,7 @@ export async function validateApprovedPlan(input, approval, digest) {
     keys.set(item.key, ordinal);
     if (item.kind === "rabbit") {
       if (!object(item.historicalFields)) fail();
-      rabbitRecord(item.record);
+      rabbitRecord(item.record, item.historicalFields);
     } else {
       if (Object.hasOwn(item, "historicalFields")) fail();
       validateHistoricalDocument({ source: item.source, record: item.record });

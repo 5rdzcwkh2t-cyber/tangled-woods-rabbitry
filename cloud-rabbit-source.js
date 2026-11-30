@@ -16,6 +16,7 @@
     "Prefix", "Name", "Sex", "Tattoo", "Breed", "Color", "DoB", "Father", "Mother",
     "Weight", "Status", "Bio", "WeanedDate", "Notes"
   ]);
+  const IMPORT_DATE_FIELDS = ["DoB", "WeanedDate", "Acquired", "Status Date"];
 
   function isArchivedRabbit(record) {
     return record?.Archived === true;
@@ -58,6 +59,17 @@
     const [year, month, day] = value.split("-").map(Number);
     const date = new Date(Date.UTC(year, month - 1, day));
     return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+  }
+
+  function historicalRabbitDates(record) {
+    const reviews = record?.importHistoricalFields?.dateReview;
+    if (!record?.importProvenance?.jobId || !Array.isArray(reviews)) return [];
+    return reviews.filter(review => review && IMPORT_DATE_FIELDS.includes(review.field)).map(review => ({
+      field: review.field,
+      original: typeof review.original === "string" ? review.original : null,
+      reviewed: isValidDate(review.proposed) ? review.proposed : null,
+      pending: !isValidDate(record[review.field])
+    }));
   }
 
   function validateWeightHistory(history) {
@@ -368,7 +380,7 @@
     MILESTONE_FIELDS, buildWeightHistoryFromDraft, clearMilestoneDraft, createArchiveRevision, createController, createMilestoneRevision,
     createWeightRevision, filterCloudRecords, isArchivedRabbit, isDevelopmentPreviewHost,
     isValidDate, nextCloudView, requestMessage, validateMilestones, validateWeightHistory,
-    weightFromParts, eligibleParents, serializeParentChange
+    weightFromParts, eligibleParents, serializeParentChange, historicalRabbitDates
   };
 
   if (typeof window.render !== "function" || typeof window.nav !== "function") return;
@@ -835,6 +847,31 @@
       line.append(label, document.createTextNode(String(rabbit[field])));
       card.append(line);
     }
+    const history = rabbit.importProvenance?.jobId ? rabbit.importHistoricalFields : null;
+    if (history) {
+      const dates = historicalRabbitDates(rabbit);
+      if (dates.some(date => date.pending)) card.append(node("p",
+        "Some historical profile dates are unset. Review the originals below and use Edit rabbit to enter verified dates.", "muted"));
+      const details = node("details");
+      details.append(node("summary", "Imported historical fields"));
+      for (const date of dates) details.append(node("p",
+        `${date.field} · Source: ${date.original ?? "Not recorded"} · Reviewed at import: ${date.reviewed ?? "Not recorded"}`));
+      for (const [label, value] of [
+        ["Original status", history.originalStatus],
+        ["Recorded sire name", history.parentNames?.Father],
+        ["Recorded dam name", history.parentNames?.Mother],
+        ...Object.entries(history.unmapped ?? {})
+      ]) {
+        if (value === undefined) continue;
+        const line = node("p");
+        line.style.whiteSpace = "pre-wrap";
+        line.style.overflowWrap = "anywhere";
+        line.append(node("strong", `${label}: `),
+          document.createTextNode(typeof value === "string" ? value : JSON.stringify(value)));
+        details.append(line);
+      }
+      card.append(details);
+    }
     if (!card.childNodes.length) card.append(node("p", "No additional rabbit details are available.", "muted"));
     const gallery = node("section");
     const weight = renderCloudWeightCard(entry);
@@ -934,6 +971,11 @@
     const form = document.createElement("form");
     const dateField = Object.hasOwn(draft, "DOB") && !Object.hasOwn(draft, "DoB") ? "DOB" : "DoB";
     const fields = CLOUD_PROFILE_FIELDS.map((field) => field === "DoB" ? dateField : field);
+    const importedDates = historicalRabbitDates(draft);
+    for (const field of ["Acquired", "Status Date"]) {
+      if (editing && draft.importProvenance?.jobId &&
+          (Object.hasOwn(draft, field) || importedDates.some(date => date.field === field))) fields.push(field);
+    }
     const changes = parentDrafts.get(draft) || {};
     const readChanges = {};
     parentDrafts.set(draft, changes);
@@ -945,9 +987,14 @@
       const label = node("label", field);
       const input = document.createElement(field === "Notes" || field === "Bio" ? "textarea" : "input");
       input.name = field;
+      if (editing && draft.importProvenance?.jobId && IMPORT_DATE_FIELDS.includes(field)) input.type = "date";
       input.value = draft[field] || "";
       input.oninput = () => { draft[field] = input.value; };
       label.append(input);
+      const historical = importedDates.find(date => date.field === field);
+      if (historical?.pending) label.append(node("span",
+        historical.original === null ? "No date in the source. Leave blank or enter a verified date." :
+          `Source date: ${historical.original || "(blank)"}. Leave blank or enter a verified date.`, "muted"));
       form.append(label);
     }
     const saveButton = node("button", editing ? "Save new revision" : "Save rabbit", "primary");

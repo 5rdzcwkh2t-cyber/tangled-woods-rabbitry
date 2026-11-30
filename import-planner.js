@@ -2,6 +2,8 @@ import { encodeRabbitId, decodeRabbitId } from "./rabbit-typed-id.js";
 import { validateRabbitRecord } from "./rabbit-record-contract.js";
 import { BREEDING_STATUSES, BREEDING_OUTCOMES, validateBreedingRecord, validateLitterRecord } from "./breeding-litter-contracts.js";
 import { isFinancialImportField as finance } from "./import-financial-fields.js";
+import { archivesHistoricalRabbit, HISTORICAL_RABBIT_DATE_FIELDS, HISTORICAL_RABBIT_STATUS_WARNING,
+  MISSING_HISTORICAL_RABBIT_DATE } from "./controlled-import-plan.js";
 
 const TYPES = ["rabbit", "breeding", "litter", "kit", "photo"];
 const STATES = ["create", "already present", "suggested match", "conflict", "blocked", "deferred"];
@@ -20,8 +22,13 @@ const fields = {
   breeding: ["_id", "date", "expectedKindlingDate", "kindledDate", "status", "outcome", "notes"],
   litter: [...common, "Born", "Bred", "Dam", "Sire", ...counts]
 };
+const litterLinks = ["litterId", "litterID", "LitterId", "LitterID", "Litter ID", "litterTypedId"];
+const parentLinks = {
+  Father: ["FatherID", "FatherId", "fatherId", "FatherTypedId", "fatherTypedId", "SireID", "SireId", "sireId", "Sire ID", "sireTypedId"],
+  Mother: ["MotherID", "MotherId", "motherId", "MotherTypedId", "motherTypedId", "DamID", "DamId", "damId", "Dam ID", "damTypedId"]
+};
 const links = {
-  rabbit: ["FatherID", "FatherTypedId", "MotherID", "MotherTypedId", "litterId", "litterTypedId"],
+  rabbit: [...parentLinks.Father, ...parentLinks.Mother, ...litterLinks],
   breeding: ["doeId", "doeTypedId", "buckId", "buckTypedId"],
   litter: ["breedingId", "breedingTypedId", "DamID", "MotherID", "damTypedId", "SireID", "FatherID", "sireTypedId", "Father", "Mother"]
 };
@@ -177,13 +184,15 @@ async function makeRow(type, raw, index, source) {
   const provided = safe[found[0]];
   const hasId = idValid(provided);
   const stable = hasId ? encodeRabbitId(provided) : `sha256:${await digest(bytes(canon(safe)))}`;
-  const row = { type: type === "rabbit" && (present(safe.litterId) || present(safe.litterTypedId)) ? "kit" : type,
+  const row = { type: type === "rabbit" && litterLinks.some(key => present(safe[key])) ? "kit" : type,
     collection: type, sourceId: `${type}:${stable}`, sourceRecordId: hasId ? provided : null,
     sourceRow: index + 1, label: String(safe.Name || safe.date || `${type} ${index + 1}`), proposed: {},
     mappings: [], unmapped: {}, excluded, issues: [], relationships: [], dependencies: [], match: "create", candidates: [] };
   if (found.some(key => !idValid(safe[key]) || !Object.is(safe[key], provided))) issue(row, "blocked", "Invalid or conflicting source ID fields.");
   if (!hasId) issue(row, "info", "No explicit ID. Identity is a hash of the nonfinancial row and changes if the row is edited.");
-  const aliases = type === "rabbit" ? { name: "Name", sex: "Sex", DOB: "DoB", dob: "DoB" } : {};
+  const aliases = type === "rabbit" ? { name: "Name", sex: "Sex", status: "Status", DOB: "DoB", dob: "DoB",
+    "Date of Birth": "DoB", "Birth Date": "DoB", "Date Acquired": "Acquired", StatusDate: "Status Date",
+    "Weaned Date": "WeanedDate", Sire: "Father", Dam: "Mother", "Sire Name": "Father", "Dam Name": "Mother" } : {};
   for (const [key, value] of Object.entries(safe)) {
     if (idFields.includes(key)) {
       row.mappings.push({ from: key, to: "source identity", value });
@@ -211,7 +220,13 @@ async function makeRow(type, raw, index, source) {
       issue(row, "conflict", `Conflicting mappings for ${target}.`);
     } else if (next !== undefined) row.proposed[target] = next;
     row.mappings.push({ from: key, to: target, original: value, value: next ?? null,
-      disposition: next === undefined ? "blank → absent" : Object.is(value, next) ? "preserve" : "transform" });
+      disposition: next === undefined ? "blank → absent" : key === target && Object.is(value, next) ? "preserve" : "transform" });
+  }
+  if (row.type === "rabbit") for (const field of ["Father", "Mother", "Status"]) {
+    if (row.proposed[field] !== null) continue;
+    delete row.proposed[field];
+    const mapped = row.mappings.find(mapping => mapping.to === field);
+    mapped.disposition = "null → absent in profile";
   }
   row.proposed._id = hasId ? provided : `import-${type}-${stable.slice(7)}`;
   return { row, safe };
@@ -240,18 +255,36 @@ function normalizeHistory(row, format, checks, evidence, overrides, applied) {
   row.dateFields = [];
   function date(value, field, required = false) {
     const override = overrides.get(JSON.stringify([row.reviewId, field]));
-    if (!present(value) && !required && !override) return value;
-    const result = historicalDate(value, format, checks.isValidDate);
-    seen.add(result.kind);
+    const historicalProfileDate = row.type === "rabbit" && HISTORICAL_RABBIT_DATE_FIELDS.includes(field);
+    const missing = !present(value);
+    if (missing && !required && !override && !(historicalProfileDate && (field === "DoB" || has(record, field)))) return value;
+    const result = historicalProfileDate && missing ? { kind: "missing" } : historicalDate(value, format, checks.isValidDate);
+    if (result.kind !== "missing") seen.add(result.kind);
     const proposed = override?.value ?? result.value;
     row.dateFields.push({ field, original: value ?? null, proposed: proposed ?? null, kind: result.kind,
+      ...(historicalProfileDate && missing ? { sourcePresent: has(record, field) } : {}),
       ...(result.kind === "ambiguous" ? { monthFirst: result.mdy, dayFirst: result.dmy } : {}),
       overridden: !!override });
+    if (historicalProfileDate && !missing && typeof value !== "string") {
+      issue(row, "blocked", `Invalid ${field} date type. A source date must be text or blank.`, "Invalid calendar date");
+      return value;
+    }
     if (override) {
       applied.push(override);
       row.mappings.push({ from: field, to: field, original: value ?? null, value: override.value,
         disposition: "explicit field override" });
       return override.value;
+    }
+    if (historicalProfileDate && !result.value && (missing || typeof value === "string")) {
+      const note = missing ? `${field} was missing or blank.` :
+        result.kind === "ambiguous" ? `${field} (${value}) is ambiguous: month/day/year gives ${result.mdy}, day/month/year gives ${result.dmy}.` :
+          `Invalid ${field} date.`;
+      // Retain the original in dateReview and leave the live profile field unset.
+      const reason = missing ? MISSING_HISTORICAL_RABBIT_DATE :
+        result.kind === "ambiguous" ? "Ambiguous slash date" : "Invalid calendar date";
+      issue(row, "warning", `${note} The cloud profile date will stay blank until reviewed.`, reason);
+      delete record[field];
+      return undefined;
     }
     if (result.kind === "invalid") issue(row, "blocked", `Invalid ${field} date.`, "Invalid calendar date");
     else if (!result.value) issue(row, "blocked",
@@ -270,7 +303,7 @@ function normalizeHistory(row, format, checks, evidence, overrides, applied) {
     }
   }
   if (row.collection === "rabbit") {
-    for (const key of ["DoB", "WeanedDate", "Acquired", "Status Date"]) field(key);
+    for (const key of HISTORICAL_RABBIT_DATE_FIELDS) field(key, row.type === "rabbit" && key === "DoB");
     if (Array.isArray(record.weightHistory)) {
       record.weightHistory = record.weightHistory.map((item, index) => object(item) && has(item, "date")
         ? { ...item, date: date(item.date, `weightHistory[${index}].date`, true) } : item);
@@ -281,14 +314,18 @@ function normalizeHistory(row, format, checks, evidence, overrides, applied) {
         record.kitMilestones[key] = date(record.kitMilestones[key], `kitMilestones.${key}`, true);
       }
     }
-    if (["sold", "deceased", "dead", "died", "culled"].includes(orderedText(record.Status))) {
+    if (row.type === "rabbit" ? archivesHistoricalRabbit(record.Status) :
+        ["sold", "deceased", "dead", "died", "culled"].includes(orderedText(record.Status))) {
       if (!has(record, "Archived") || typeof record.Archived === "boolean") {
         if (record.Archived !== true) {
-          row.mappings.push({ from: "Status", to: "Archived", original: record.Archived ?? null,
-            value: true, disposition: "historical inactive status → archived; original status preserved" });
+          row.mappings.push({ from: "Archived", to: "Archived", original: record.Archived ?? null,
+            value: true, disposition: "historical status → archived; original status preserved" });
           record.Archived = true;
         }
       }
+      if (row.type === "rabbit") issue(row, "warning",
+        "This historical status is preserved verbatim. The rabbit stays out of active inventory until explicitly unarchived.",
+        HISTORICAL_RABBIT_STATUS_WARNING);
     }
     if (present(record.Weight)) issue(row, "info",
       "Original Weight is preserved as an undated profile value. It does not create a dated observation.",
@@ -504,7 +541,7 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
       }
       try { validateRabbitRecord(record); } catch (error) { issue(row, "blocked", error.message, "Invalid rabbit record fields"); }
       if (row.type === "kit") {
-        const litter = associate(row, "litter", "litter", refs(safe, "litterId", "litterTypedId"), true);
+        const litter = associate(row, "litter", "litter", refs(safe, ...litterLinks), true);
         if (litter) {
           record.litterTypedId = litter.typedId;
           for (const [field, inherited] of [["DoB", "Born"], ["Breed", "Breed"], ["Father", "Sire"], ["Mother", "Dam"]]) {
@@ -516,11 +553,12 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
       }
       for (const [role, expected] of [["Father", "buck"], ["Mother", "doe"]]) {
         const correction = corrections.get(`${row.sourceId}|${role}`);
-        const original = refs(safe, `${role}ID`, `${role}TypedId`);
+        const original = refs(safe, ...parentLinks[role]);
         if (correction) row.mappings.push({ from: `parentLinks.${role}`, to: "reviewed pedigree correction", value: correction });
         if (correction?.kind === "text") {
           row.relationships.push({ role, text: correction.label });
           if (row.type === "kit") issue(row, "deferred", "Manual kit pedigree correction cannot override inherited links.");
+          if (original.length) issue(row, "deferred", "Explicit source pedigree links remain preview-only.");
           continue;
         }
         const references = correction?.kind === "record"
@@ -718,7 +756,7 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
     limitations: [
       "No writes or merges are available. Create means a preview candidate only.",
       "Authenticated lists include live records only. Hidden tombstone collisions cannot be ruled out.",
-      "Unknown fields and blocked records require review. The original file remains the source of record."
+      "Eligible standalone rabbits can carry nonfinancial historical fields and original dates. Unresolved profile dates stay unset."
     ],
     counts: Object.fromEntries(TYPES.map(type => [type, rows.filter(row => row.type === type).length])),
     classifications: Object.fromEntries(STATES.map(state => [state, rows.filter(row => row.classification === state).length])),

@@ -212,9 +212,14 @@ test("Import page previews locally, compares only on request, and downloads a re
   class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.isConnected = false; this.selectedIndex = 0; }
     append(...children) {
-      for (const child of children) { child.parent = this; this.children.push(child); }
+      for (const child of children) {
+        child.parent = this;
+        for (const descendant of child.all()) descendant.isConnected = this.isConnected;
+        this.children.push(child);
+      }
       if (this.tag === "select") this.value ??= children[0]?.value;
     }
+    prepend(child) { child.parent = this; this.children.unshift(child); }
     replaceChildren(...children) {
       for (const child of this.children) child.isConnected = false;
       this.children = [];
@@ -275,7 +280,7 @@ test("Import page previews locally, compares only on request, and downloads a re
     reason.selectedIndex = 1;
     reason.value = "Ambiguous slash date";
     reason.onchange();
-    const detail = get("blocked · rabbit · Ambiguous rabbit").parent;
+    const detail = get("deferred · rabbit · Ambiguous rabbit").parent;
     assert.equal(get("deferred · rabbit · Clear rabbit"), undefined);
     detail.open = true;
     detail.toggle();
@@ -299,6 +304,16 @@ test("Import page previews locally, compares only on request, and downloads a re
     assert.equal(resolved.resolutions.dates[0].value, "2019-04-03");
     assert.equal(resolved.records[0].dateFields[0].original, "04/03/2019");
     assert.equal(calls.length, 3);
+    await get("Compare with cloud records").onclick();
+    await get("Review executable records").onclick();
+    get("Select eligible standalone rabbits").onclick();
+    assert.ok(get("Added 2 eligible rabbits to this selection. Review the plan before saving approval."));
+    await get("Review selected plan").onclick();
+    assert.ok(get("Confirm this create-only plan"));
+    assert.equal(get("Save explicit approval").disabled, true);
+    await get("Save explicit approval").onclick();
+    assert.equal(calls.length, 6);
+    assert.ok(calls.every(([, init]) => init.method === "GET"));
   } finally {
     for (const [key, descriptor] of Object.entries(original)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
@@ -330,8 +345,10 @@ test("mixed historical dates retain originals and sold rabbits are proposed as a
   const unresolved = await buildImportPreview(source, { checks, cloud: empty });
   assert.equal(unresolved.dates.mixed, true);
   assert.equal(unresolved.dates.affectedRecords.ambiguous, 1);
-  assert.equal(unresolved.records[0].classification, "blocked");
-  assert.equal(unresolved.records[0].proposed.DoB, "04/03/2019");
+  assert.equal(unresolved.records[0].classification, "deferred");
+  assert.equal(unresolved.records[0].proposed.DoB, undefined);
+  assert.equal(unresolved.records[0].dateFields[0].original, "04/03/2019");
+  assert.ok(unresolved.records[0].issues.some(issue => issue.level === "warning" && issue.reason === "Ambiguous slash date"));
   assert.ok(unresolved.issues.some(item => /Mixed slash-date/.test(item.message)));
   for (const [dateFormat, birthday] of [["mdy", "2019-04-03"], ["dmy", "2019-03-04"]]) {
     const reviewed = await buildImportPreview(source, { checks, cloud: empty, dateFormat });
@@ -365,6 +382,83 @@ test("nested history normalizes before validation and reason totals count affect
   assert.ok(dated.mappings.some(item => item.to === "weightHistory[0].date" && item.original === "29/02/2020"));
   assert.deepEqual(report.validationReasons.find(item => item.reason === "Invalid calendar date"),
     { reason: "Invalid calendar date", count: 2 });
+});
+
+test("historical JSON keeps originals, archived statuses, names and detailed nonfinancial fields in a bulk-ready draft", async () => {
+  const source = await json(backup([
+    rabbit("old", "Synthetic Blue Belle", "Doe", {
+      DOB: "04/03/2019", Acquired: "07/18/2020", "Status Date": "15/10/2020",
+      status: "Sold", Archived: false, Sire: "  Historic Buck  ", Dam: "Historic Doe", Weight: "3 lbs",
+      Genotype: "Aa Bb", "Registration Number": "R-001", "Championship Number": "C-000",
+      Legs: ["first", 0], Category: "", "Cage ID": "A-03", "Total Litters": 4, "Total Kits": 0,
+      "Sold Kits": "2", History: { original: "  preserve  ", USDPrice: 42 }
+    }),
+    rabbit("missing", "Synthetic blank", "Buck", { DoB: null, Status: "Transferred out", WeanedDate: "" }),
+    rabbit("unrecorded", "Synthetic no dates", "Doe", { Status: "Active" }),
+    rabbit("bad-weight", "Synthetic malformed weight", "Buck", { weightHistory: [{ date: "04/03/2020", ounces: 17 }] }),
+    rabbit("pedigree", "Synthetic link", "Doe", { SireID: "missing" }),
+    rabbit("linked-kit", "Synthetic kit", "Doe", { "Litter ID": "unsupported" })
+  ]));
+  const report = await buildImportPreview(source, { checks, cloud: empty, destination });
+  const { items, omitted } = makeExecutionDraft(report);
+  assert.deepEqual(items.map(item => item.source.id), ["old", "missing", "unrecorded"]);
+  assert.equal(omitted.length, 3);
+  const [old, missing, unrecorded] = items;
+  assert.equal(old.record.DoB, undefined);
+  assert.equal(old.record.Acquired, "2020-07-18");
+  assert.equal(old.record["Status Date"], "2020-10-15");
+  assert.equal(old.record.Status, "Sold");
+  assert.equal(old.record.Archived, true);
+  assert.equal(old.record.Weight, "3 lbs");
+  assert.equal(old.record.weightHistory, undefined);
+  assert.equal(old.record.Father, "  Historic Buck  ");
+  assert.equal(old.record.FatherTypedId, undefined);
+  assert.deepEqual(old.historicalFields.parentNames, { Father: "  Historic Buck  ", Mother: "Historic Doe" });
+  assert.deepEqual(old.historicalFields.unmapped, {
+    Genotype: "Aa Bb", "Registration Number": "R-001", "Championship Number": "C-000",
+    Legs: ["first", 0], Category: "", "Cage ID": "A-03", "Total Litters": 4, "Total Kits": 0,
+    "Sold Kits": "2", History: { original: "  preserve  " }
+  });
+  assert.equal(old.historicalFields.originalStatus, "Sold");
+  assert.equal(old.historicalFields.dateReview[0].original, "04/03/2019");
+  assert.equal(old.historicalFields.dateReview[0].proposed, null);
+  assert.equal(missing.historicalFields.dateReview[0].sourcePresent, true);
+  assert.equal(missing.historicalFields.dateReview[1].original, "");
+  assert.equal(missing.record.Archived, true);
+  assert.equal(unrecorded.historicalFields.dateReview[0].sourcePresent, false);
+  assert.equal(unrecorded.record.Archived, undefined);
+  const approved = { version: 1, sourceFingerprint: source.sha256, items };
+  assert.deepEqual(await validateApprovedPlan(approved, APPROVAL, await importSha(approved)), approved);
+  const reviewed = await buildImportPreview(source, { checks, cloud: empty, destination, dateFormat: "dmy" });
+  const reviewedOld = makeExecutionDraft(reviewed).items[0];
+  assert.equal(reviewedOld.record.DoB, "2019-03-04");
+  assert.equal(reviewedOld.historicalFields.dateReview[0].original, "04/03/2019");
+  assert.deepEqual(reviewedOld.source, old.source);
+  const duplicate = await buildImportPreview(source, { checks, destination,
+    cloud: { ...empty, rabbit: [cloudRabbit(rabbit("old", "Existing exact ID"))] } });
+  assert.ok(makeExecutionDraft(duplicate).omitted.some(item => item.label === "Synthetic Blue Belle"));
+});
+
+test("synthetic Everbreed historical columns remain lossless while ambiguous and missing births stay unset", async () => {
+  const csv = "Name,Father,Mother,Breed,Sex,DoB,Status,Weight,Genotype,Registration Number,Champion Number,Legs,Category,Cage,Total Kits,Purchase Price\n" +
+    "Synthetic CSV old,Historic Sire,Historic Dam,Rex,Doe,4/3/2019,Deceased,3 lbs,Aa,R-01,C-02,0,Show,4B,6,44\n" +
+    ["Synthetic CSV blank", "", "", "Rex", "Buck", "", "Available", "", "", "", "", "", "", "", "0", ""].join(",");
+  const source = await parseImportFile(file(csv, "synthetic-breeders.csv"), "rabbit-csv");
+  const report = await buildImportPreview(source, { checks, cloud: empty, destination });
+  const { items } = makeExecutionDraft(report);
+  assert.equal(items.length, 2);
+  const [old, blank] = items;
+  assert.equal(old.source.system, "everbreed-rabbits");
+  assert.equal(old.record.Archived, true);
+  assert.equal(old.record.DoB, undefined);
+  assert.equal(old.historicalFields.dateReview[0].original, "4/3/2019");
+  assert.equal(old.historicalFields.unmapped["Total Kits"], "6");
+  assert.equal(old.historicalFields.unmapped.Legs, "0");
+  assert.equal(old.historicalFields.unmapped["Purchase Price"], undefined);
+  assert.equal(blank.historicalFields.dateReview[0].original, "");
+  assert.equal(blank.record.Archived, undefined);
+  const approved = { version: 1, sourceFingerprint: source.sha256, items };
+  await validateApprovedPlan(approved, APPROVAL, await importSha(approved));
 });
 
 test("historical sidecars preserve nested nonfinancial values and never synthesize a breeding", async () => {

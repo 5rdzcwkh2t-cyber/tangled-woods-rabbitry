@@ -50,6 +50,7 @@ async function loadController(fetchImpl) {
     createMilestoneRevision: context.window.twCloudRabbitSource.createMilestoneRevision,
     createWeightRevision: context.window.twCloudRabbitSource.createWeightRevision,
     filterCloudRecords: context.window.twCloudRabbitSource.filterCloudRecords,
+    historicalRabbitDates: context.window.twCloudRabbitSource.historicalRabbitDates,
     eligibleParents: context.window.twCloudRabbitSource.eligibleParents,
     serializeParentChange: context.window.twCloudRabbitSource.serializeParentChange,
     isDevelopmentPreviewHost: context.window.twCloudRabbitSource.isDevelopmentPreviewHost,
@@ -60,6 +61,27 @@ async function loadController(fetchImpl) {
     weightFromParts: context.window.twCloudRabbitSource.weightFromParts
   };
 }
+
+test("historical date hints use original values and mark corrected profile dates as reviewed", async () => {
+  const { historicalRabbitDates } = await loadController();
+  const record = {
+    importProvenance: { jobId: "synthetic" },
+    importHistoricalFields: { dateReview: [
+      { field: "DoB", original: "04/03/2019", proposed: null },
+      { field: "Acquired", original: "07/18/2020", proposed: "2020-07-18" },
+      { field: "weightHistory[0].date", original: "04/03/2021", proposed: null }
+    ] },
+    Acquired: "2020-07-18"
+  };
+  const notes = () => Array.from(historicalRabbitDates(record), date => ({ ...date }));
+  assert.deepEqual(notes(), [
+    { field: "DoB", original: "04/03/2019", reviewed: null, pending: true },
+    { field: "Acquired", original: "07/18/2020", reviewed: "2020-07-18", pending: false }
+  ]);
+  record.DoB = "2019-04-03";
+  assert.equal(notes()[0].pending, false);
+  assert.equal(notes()[0].original, "04/03/2019");
+});
 
 test("refreshing after a photo revision updates the selected cloud record without crossing source switches", async () => {
   const original = versionedRabbit("cloud-1", "Original", 2);

@@ -1,7 +1,13 @@
-import { APPROVAL, MAX_IMPORT_ITEMS, canonicalImportJson, importSha, makeExecutionDraft } from "./controlled-import-plan.js";
+import { APPROVAL, MAX_IMPORT_ITEMS, canonicalImportJson, importSha, isPreservedRabbitDate, makeExecutionDraft } from "./controlled-import-plan.js";
 
 const route = "/api/test-controlled-import";
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const maxPlanBytes = 200 * 1024;
+const planSize = plan => new TextEncoder().encode(canonicalImportJson(plan)).length;
+
+function preservedDateCount(item) {
+  return (item.historicalFields?.dateReview ?? []).filter(isPreservedRabbitDate).length;
+}
 export function createImportJobClient(rabbitryId, fetchImpl = (...args) => fetch(...args)) {
   async function call(body, id) {
     let response;
@@ -106,24 +112,44 @@ export function mountControlledImport(panel, { destination, fetchImpl, download 
     const selection = node("div");
     const candidates = draft.items.map(item => {
       const box = node("input"); box.type = "checkbox";
-      const label = node("label", `${item.kind} · ${item.record.Name || item.record.name || item.key}`);
+      const pendingDates = preservedDateCount(item);
+      const label = node("label", `${item.kind} · ${item.record.Name || item.record.name || item.key}` +
+        (pendingDates ? ` · ${pendingDates} blank profile ${pendingDates === 1 ? "date" : "dates"}` : "") +
+        (item.kind === "rabbit" && item.record.Archived ? " · archived" : ""));
       label.prepend(box);
       selection.append(label);
       return { item, box };
     });
+    const selectedItems = () => candidates.filter(({ box }) => box.checked).map(({ item }) => item);
+    const planFor = items => ({ version: 1, sourceFingerprint: report.source.sha256, items });
+    const bulk = button("Select eligible standalone rabbits", () => {
+      if (report !== preview || busy) return;
+      const selected = selectedItems();
+      let added = 0;
+      for (const { item, box } of candidates) {
+        if (box.checked || item.kind !== "rabbit") continue;
+        if (selected.length >= MAX_IMPORT_ITEMS || planSize(planFor([...selected, item])) > maxPlanBytes) break;
+        selected.push(item);
+        box.checked = true;
+        added++;
+      }
+      status.textContent = `Added ${added} eligible rabbits to this selection. Review the plan before saving approval.`;
+    });
+    bulk.disabled = !draft.items.some(item => item.kind === "rabbit");
     review.append(node("h4", "Select records for approval"),
       node("p", `Destination: development rabbitry ${destination.rabbitryId} · source SHA-256 ${report.source.sha256}`),
       node("p", `${draft.items.length} eligible · ${draft.omitted.length} excluded or deferred · choose up to ${MAX_IMPORT_ITEMS} per job.`),
-      selection, button("Review selected plan", async () => {
+      node("p", "Preserved historical fields travel with the selected rabbits. Blank dates remain unset and can be reviewed in the rabbit editor."),
+      bulk, selection, button("Review selected plan", async () => {
         if (report !== preview) return;
-        const items = candidates.filter(({ box }) => box.checked).map(({ item }) => item);
+        const items = selectedItems();
         const selectedKeys = new Set(items.map(item => item.key));
         if (items.some(item => item.dependsOn.some(key => !selectedKeys.has(key)))) {
           status.textContent = "Select the required parent records before reviewing the plan.";
           return;
         }
-        const plan = { version: 1, sourceFingerprint: report.source.sha256, items };
-        if (!items.length || items.length > MAX_IMPORT_ITEMS || new TextEncoder().encode(canonicalImportJson(plan)).length > 200 * 1024) {
+        const plan = planFor(items);
+        if (!items.length || items.length > MAX_IMPORT_ITEMS || planSize(plan) > maxPlanBytes) {
           status.textContent = "Choose 1–50 records and keep the approved plan under 200 KiB.";
           return;
         }
@@ -143,8 +169,11 @@ export function mountControlledImport(panel, { destination, fetchImpl, download 
         });
         approve.disabled = true;
         consent.onchange = () => { approve.disabled = !consent.checked; };
+        const pending = items.filter(item => preservedDateCount(item) > 0).length;
+        const archived = items.filter(item => item.kind === "rabbit" && item.record.Archived === true).length;
         review.replaceChildren(node("h4", "Confirm this create-only plan"),
           node("p", `${items.length} records · plan SHA-256 ${digest}. Saving approval stores the plan. A separate action runs each batch.`),
+          ...(pending || archived ? [node("p", `${pending} rabbits with blank historical profile dates · ${archived} archived rabbits.`)] : []),
           details, label, approve, button("Back to selection", showSelection));
       }));
   }

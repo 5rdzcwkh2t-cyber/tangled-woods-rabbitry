@@ -7,6 +7,7 @@ import { onRequestGet, onRequestPost } from "../functions/api/test-controlled-im
 import { onRequestGet as listHistorical, onRequestPost as writeHistorical } from "../functions/api/test-historical-litters.js";
 import { onRequestPost as createRabbit } from "../functions/api/test-create-versioned-rabbit.js";
 import { onRequestPost as deleteRabbit } from "../functions/api/test-delete-versioned-rabbit.js";
+import { onRequestPost as updateRabbit } from "../functions/api/test-update-versioned-rabbit.js";
 import { onRequestPost as createBreeding } from "../functions/api/test-create-versioned-breeding.js";
 import { onRequestPost as createLitter } from "../functions/api/test-create-versioned-litter.js";
 import { onRequestPost as deleteLitter } from "../functions/api/test-delete-versioned-litter.js";
@@ -309,4 +310,69 @@ test("execution draft orders source parents before historical snapshots and pres
   assert.equal(draft.items[1].record.totals["Total Kits"], 0);
   assert.equal(draft.omitted[0].sourceId, "linked");
   assert.equal(makeExecutionDraft({ ...report, compared: false }), null);
+});
+
+test("historical rabbit creation and correction preserve immutable originals and null birth projection until reviewed", async t => {
+  const f = await fixture(t);
+  const item = rabbit("old-rabbit");
+  item.record = { Name: "Synthetic old rabbit", Sex: "Doe", Archived: true, Status: "Retired",
+    Father: "Historic Buck", Mother: "Historic Doe", Weight: "3 lbs", Acquired: "2020-07-18" };
+  item.historicalFields = {
+    originalStatus: "Retired", parentNames: { Father: "Historic Buck", Mother: "Historic Doe" },
+    dateReview: [
+      { field: "DoB", original: "04/03/2019", proposed: null },
+      { field: "Acquired", original: "07/18/2020", proposed: "2020-07-18" }
+    ],
+    unmapped: { Genotype: "Aa", "Total Litters": 3, "Total Kits": 0, Legs: [0, null] }
+  };
+  const { jobId } = await json(await f.approve(plan(item)), 201);
+  const result = await json(await f.run(jobId, 0), 200);
+  const typedId = result.results[0].targetId;
+  assert.equal(result.results[0].outcome, "created");
+  const get = revision => f.database.prepare("SELECT envelope,birth_date_normalized FROM rabbit_record_versions WHERE typed_id=? AND revision=?")
+    .get(typedId, revision);
+  const initial = get(0);
+  const first = JSON.parse(initial.envelope).record;
+  assert.equal(initial.birth_date_normalized, null);
+  assert.equal(first.DoB, undefined);
+  assert.equal(first.FatherTypedId, undefined);
+  assert.equal(first.MotherTypedId, undefined);
+  assert.equal(first.litterTypedId, undefined);
+  assert.equal(first.weightHistory, undefined);
+  assert.equal(first.Archived, true);
+  assert.deepEqual(first.importHistoricalFields, item.historicalFields);
+  const correction = { ...first, DoB: "2019-04-03", importHistoricalFields: { replaced: true } };
+  delete correction.importProvenance;
+  const update = (record, baseRevision = 0) => f.existing(updateRabbit, "test-update-versioned-rabbit", { baseRevision, record });
+  await json(await update({ ...correction, DoB: "04/03/2019" }), 400);
+  await json(await update({ ...correction, DoB: "2019-02-29" }), 400);
+  await json(await update(correction), 200);
+  await json(await update(correction), 409);
+  assert.deepEqual(get(0), initial);
+  const second = get(1);
+  const corrected = JSON.parse(second.envelope).record;
+  assert.equal(second.birth_date_normalized, "2019-04-03");
+  assert.equal(corrected.DoB, "2019-04-03");
+  assert.deepEqual(corrected.importHistoricalFields, first.importHistoricalFields);
+  assert.deepEqual(corrected.importProvenance, first.importProvenance);
+  assert.equal(corrected.Archived, true);
+});
+
+test("historical approval rejects active unrecognized status, conflicting date evidence and live links", async t => {
+  const f = await fixture(t);
+  const base = rabbit("strict-rabbit");
+  for (const item of [
+    { ...base, record: { ...base.record, Status: "Transferred", Archived: false } },
+    { ...base, record: { ...base.record, DoB: "2019-04-03" },
+      historicalFields: { dateReview: [{ field: "DoB", original: "04/03/2019", proposed: null }] } },
+    { ...base, historicalFields: { dateReview: [{ field: "DoB", original: "04/03/2019", proposed: "2019-04-03" }] } },
+    { ...base, record: { ...base.record, FatherTypedId: encodeRabbitId("blocked-link") } },
+    { ...base, record: { ...base.record, litterTypedId: encodeRabbitId("blocked-litter") } },
+    { ...base, historicalFields: { unmapped: { source: { SalePrice: 4 } } } }
+  ]) await json(await f.approve(plan(item)), 400);
+  await json(await f.existing(createRabbit, "test-create-versioned-rabbit", {
+    record: { _id: "forged", Name: "Synthetic forged import evidence", Sex: "Buck", importProvenance: { jobId: "forged" } }
+  }), 400);
+  assert.equal(f.count("controlled_import_jobs"), 0);
+  assert.equal(f.count("rabbit_record_versions"), 0);
 });

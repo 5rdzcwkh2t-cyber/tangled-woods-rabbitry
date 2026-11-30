@@ -1,5 +1,21 @@
 export const MAX_IMPORT_ITEMS = 50;
 export const APPROVAL = "approve-create-only";
+export const HISTORICAL_RABBIT_DATE_FIELDS = ["DoB", "WeanedDate", "Acquired", "Status Date"];
+export const MISSING_HISTORICAL_RABBIT_DATE = "Historical profile date missing";
+export const HISTORICAL_RABBIT_STATUS_WARNING = "Historical status needs inventory review";
+export function isHistoricalRabbitIsoDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000-")) return false;
+  const date = new Date(value + "T00:00:00Z");
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+const activeRabbitStatuses = new Set(["active", "available", "owned", "retained", "kept", "keeper", "breeder", "breeding", "for sale"]);
+export function archivesHistoricalRabbit(status) {
+  const normalized = typeof status === "string" ? status.trim().toLowerCase().replace(/\s+/g, " ") : "";
+  return normalized !== "" && !activeRabbitStatuses.has(normalized);
+}
+
+export const isPreservedRabbitDate = field => HISTORICAL_RABBIT_DATE_FIELDS.includes(field.field) &&
+  field.proposed === null && (field.original === null || typeof field.original === "string");
 export function canonicalImportJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalImportJson).join(",")}]`;
   if (value !== null && typeof value === "object") return `{${Object.keys(value).sort().map(key =>
@@ -14,6 +30,7 @@ export async function importSha(value) {
 const systems = { json: "application-json", "rabbit-csv": "everbreed-rabbits", "litter-csv": "everbreed-litters" };
 const totals = ["Total Kits", "Live Kits", "Stillborn Kits", "Died Kits", "Sold Kits"];
 const historicalDateReasons = new Set(["Ambiguous slash date", "Invalid calendar date"]);
+const safeRabbitWarnings = new Set([...historicalDateReasons, MISSING_HISTORICAL_RABBIT_DATE, HISTORICAL_RABBIT_STATUS_WARNING]);
 const dateMapping = (row, key, raw) => {
   const field = row.dateFields?.find(item => item.field === key);
   const original = typeof field?.original === "string" ? field.original : field?.overridden ? "" : raw;
@@ -44,7 +61,8 @@ export function makeExecutionDraft(report) {
       row.relationships.every(link => !link.target || ["dam", "sire"].includes(link.role));
     const independentRabbit = row.type === "rabbit" && ["create", "deferred"].includes(row.classification) &&
       !ambiguousDependency && !row.candidates.length &&
-      !row.issues.some(issue => issue.level !== "info" && issue.reason !== "Unmapped historical fields");
+      !row.issues.some(issue => issue.level !== "info" && issue.reason !== "Unmapped historical fields" &&
+        !(issue.level === "warning" && safeRabbitWarnings.has(issue.reason)));
     const historicalLitter = row.type === "litter" && row.historicalLitter &&
       ["create", "deferred", "blocked"].includes(row.classification) &&
       !row.candidates.length && snapshotDependencies &&
@@ -53,6 +71,11 @@ export function makeExecutionDraft(report) {
           issue.reason === "Dependency requires review" && row.dependencies.length)));
     if (independentRabbit) {
       const { _id, ...record } = row.proposed;
+      for (const field of row.dateFields ?? []) if (isPreservedRabbitDate(field)) delete record[field.field];
+      if (typeof record.Status === "string") fields.originalStatus = record.Status;
+      const parentNames = Object.fromEntries(["Father", "Mother"].filter(role => typeof record[role] === "string")
+        .map(role => [role, record[role]]));
+      if (Object.keys(parentNames).length) fields.parentNames = parentNames;
       items.push({ key: row.sourceId, kind: "rabbit", source, record, historicalFields: fields, dependsOn: [] });
     } else if (historicalLitter) {
       const history = row.historicalLitter;
