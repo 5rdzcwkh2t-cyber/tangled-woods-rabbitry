@@ -15,7 +15,7 @@ const counts = ["Total Kits", "Live Kits", "Stillborn Kits", "Died Kits", "Sold 
 const common = ["_id", "Archived", "Name", "Prefix", "Breed", "Notes", "Status"];
 const fields = {
   rabbit: [...common, "Sex", "Tattoo", "Color", "DoB", "Father", "Mother", "Weight", "Bio", "WeanedDate",
-    "weightHistory", "kitMilestones", "kitStatus"],
+    "weightHistory", "kitMilestones", "kitStatus", "Acquired", "Status Date"],
   breeding: ["_id", "date", "expectedKindlingDate", "kindledDate", "status", "outcome", "notes"],
   litter: [...common, "Born", "Bred", "Dam", "Sire", ...counts]
 };
@@ -168,7 +168,7 @@ function sanitize(value, path, excluded) {
 
 const orderedText = value => String(value ?? "").normalize("NFKC").trim().toLowerCase();
 const sex = record => orderedText(record.Sex ?? record.sex);
-const issue = (row, level, message) => row.issues.push({ level, message });
+const issue = (row, level, message, reason = message) => row.issues.push({ level, reason, message });
 const status = row => row.issues.some(item => item.level === "blocked") ? "blocked"
   : row.issues.some(item => item.level === "conflict") ? "conflict"
   : row.issues.some(item => item.level === "deferred") ? "deferred" : row.match;
@@ -201,7 +201,7 @@ async function makeRow(type, raw, index, source) {
     const target = aliases[key] || key;
     if (!fields[type].includes(target)) {
       row.unmapped[key] = value;
-      if (present(value)) issue(row, "deferred", `No approved mapping for ${key}.`);
+      if (present(value)) issue(row, "deferred", `No approved mapping for ${key}.`, "Unmapped historical fields");
       continue;
     }
     let next = value;
@@ -224,7 +224,89 @@ async function makeRow(type, raw, index, source) {
 
 const cloudKey = (type, typedId) => `${type}:${typedId}`;
 const display = record => [record.Prefix, record.Name ?? record.name].filter(Boolean).join(" ");
-const allowedDate = (value, checks) => !present(value) || checks.isValidDate(value);
+export function historicalDate(value, format, isValidDate) {
+  if (isValidDate(value)) return { value, kind: "iso" };
+  const slash = typeof value === "string" && /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(value);
+  if (!slash) return { kind: "invalid" };
+  const [, left, right, year] = slash;
+  const iso = (month, day) => `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+  const mdy = iso(left, right), dmy = iso(right, left);
+  const monthFirst = isValidDate(mdy), dayFirst = isValidDate(dmy);
+  if (!monthFirst && !dayFirst) return { kind: "invalid" };
+  if (!dayFirst) return { value: mdy, kind: "mdy" };
+  if (!monthFirst) return { value: dmy, kind: "dmy" };
+  if (mdy === dmy) return { value: mdy, kind: "same" };
+  return { value: format === "mdy" ? mdy : format === "dmy" ? dmy : undefined, kind: "ambiguous", mdy, dmy };
+}
+
+function normalizeHistory(row, format, checks, evidence) {
+  const record = row.proposed;
+  const seen = new Set();
+  function date(value, field, required = false) {
+    if (!present(value) && !required) return value;
+    const result = historicalDate(value, format, checks.isValidDate);
+    seen.add(result.kind);
+    if (result.kind === "invalid") issue(row, "blocked", `Invalid ${field} date.`, "Invalid calendar date");
+    else if (!result.value) issue(row, "blocked",
+      `${field} (${value}) is ambiguous: month/day/year gives ${result.mdy}, day/month/year gives ${result.dmy}.`, "Ambiguous slash date");
+    else if (result.value !== value) {
+      row.mappings.push({ from: field, to: field, original: value, value: result.value,
+        disposition: result.kind === "ambiguous" ? `slash date interpreted as ${format.toUpperCase()}` : "unambiguous slash date → ISO" });
+      return result.value;
+    }
+    return value;
+  }
+  function field(key, required = false) {
+    if (has(record, key) || required) {
+      const next = date(record[key], key, required);
+      if (next !== undefined) record[key] = next;
+    }
+  }
+  if (row.collection === "rabbit") {
+    for (const key of ["DoB", "WeanedDate", "Acquired", "Status Date"]) field(key);
+    if (Array.isArray(record.weightHistory)) {
+      record.weightHistory = record.weightHistory.map((item, index) => object(item) && has(item, "date")
+        ? { ...item, date: date(item.date, `weightHistory[${index}].date`, true) } : item);
+    }
+    if (object(record.kitMilestones)) {
+      record.kitMilestones = { ...record.kitMilestones };
+      for (const key of ["weaned", "separated", "readyForSale"]) if (has(record.kitMilestones, key)) {
+        record.kitMilestones[key] = date(record.kitMilestones[key], `kitMilestones.${key}`, true);
+      }
+    }
+    if (["sold", "deceased", "dead", "died", "culled"].includes(orderedText(record.Status))) {
+      if (!has(record, "Archived") || typeof record.Archived === "boolean") {
+        if (record.Archived !== true) {
+          row.mappings.push({ from: "Status", to: "Archived", original: record.Archived ?? null,
+            value: true, disposition: "historical inactive status → archived; original status preserved" });
+          record.Archived = true;
+        }
+      }
+    }
+    if (present(record.Weight)) issue(row, "info",
+      "Original Weight is preserved as an undated profile value. It does not create a dated observation.",
+      "Undated profile weight preserved");
+  } else if (row.collection === "breeding") {
+    field("date", true);
+    field("expectedKindlingDate");
+    field("kindledDate");
+  } else {
+    field("Born", true);
+    field("Bred");
+  }
+  for (const kind of seen) evidence[kind]++;
+}
+
+function groupReasons(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    for (const reason of new Set(row.issues.filter(item => item.level !== "info").map(item => item.reason))) {
+      groups.set(reason, (groups.get(reason) || 0) + 1);
+    }
+  }
+  return [...groups].map(([reason, count]) => ({ reason, count }))
+    .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason));
+}
 function indexBy(values, keyFor) {
   const index = new Map();
   for (const value of values) {
@@ -243,7 +325,8 @@ function naturalKey(type, record) {
   return tattoo ? `tattoo:${tattoo}` : orderedText(display(record)) ? `name:${orderedText(display(record))}` : null;
 }
 
-export async function buildImportPreview(source, { cloud, checks, destination = null } = {}) {
+export async function buildImportPreview(source, { cloud, checks, destination = null, dateFormat = "unambiguous" } = {}) {
+  if (!["unambiguous", "mdy", "dmy"].includes(dateFormat)) throw new Error("Choose a supported historical date format.");
   const items = (await Promise.all(Object.entries(source.collections).flatMap(([type, rows]) =>
     rows.map((raw, index) => makeRow(type, raw, index, source)))));
   const issues = [];
@@ -259,6 +342,11 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
   }
   if (backup.photoBackupVersion > 1) issues.push({ level: "deferred", message: "This photo backup version is unverified." });
   const rows = items.map(item => item.row);
+  const dateEvidence = { iso: 0, mdy: 0, dmy: 0, same: 0, ambiguous: 0, invalid: 0 };
+  for (const row of rows) normalizeHistory(row, dateFormat, checks, dateEvidence);
+  const mixedDates = dateEvidence.mdy > 0 && dateEvidence.dmy > 0;
+  if (mixedDates) issues.push({ level: "info", message:
+    "Mixed slash-date conventions detected. Unambiguous dates keep their own convention. The selected format applies only to ambiguous dates." });
   const bySource = indexBy(items, item => item.row.sourceId);
   const rabbitsByLegacyKey = indexBy(items.filter(item => item.row.collection === "rabbit"),
     ({ row }) => row.sourceRecordId === null ? null : String(row.sourceRecordId));
@@ -350,15 +438,17 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
       if (!(row.type === "kit" ? ["doe", "buck", "unknown", ""] : ["doe", "buck"]).includes(sex(record))) {
         issue(row, "blocked", "Unsupported rabbit sex for this cloud creation path.");
       }
-      for (const field of ["DoB", "WeanedDate"]) if (!allowedDate(record[field], checks)) issue(row, "blocked", `Invalid ${field} date.`);
-      if (present(record.Archived) && typeof record.Archived !== "boolean") issue(row, "blocked", "Archive flag must be Boolean.");
-      for (const [validate, value] of [[checks.validateWeightHistory, record.weightHistory], [checks.validateMilestones, record.kitMilestones]]) {
-        try { validate(value); } catch (error) { issue(row, "blocked", error.message); }
+      if (has(record, "Archived") && typeof record.Archived !== "boolean") issue(row, "blocked", "Archive flag must be Boolean.");
+      for (const [validate, value, reason] of [
+        [checks.validateWeightHistory, record.weightHistory, "Invalid weight history"],
+        [checks.validateMilestones, record.kitMilestones, "Invalid developmental milestones"]
+      ]) {
+        try { validate(value); } catch (error) { issue(row, "blocked", error.message, reason); }
       }
       if (record.WeanedDate && record.kitMilestones?.weaned && record.WeanedDate !== record.kitMilestones.weaned) {
         issue(row, "conflict", "WeanedDate and the dated weaning milestone disagree.");
       }
-      try { validateRabbitRecord(record); } catch (error) { issue(row, "blocked", error.message); }
+      try { validateRabbitRecord(record); } catch (error) { issue(row, "blocked", error.message, "Invalid rabbit record fields"); }
       if (row.type === "kit") {
         const litter = associate(row, "litter", "litter", refs(safe, "litterId", "litterTypedId"), true);
         if (litter) {
@@ -396,16 +486,14 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
       const buck = associate(row, "buck", "rabbit", refs(safe, "buckId", "buckTypedId"), true, "buck");
       if (doe) record.doeTypedId = doe.typedId;
       if (buck) record.buckTypedId = buck.typedId;
-      if (!checks.isValidDate(record.date) || !allowedDate(record.expectedKindlingDate, checks) || !allowedDate(record.kindledDate, checks) ||
-          !BREEDING_STATUSES.includes(record.status) || (record.outcome !== undefined && !BREEDING_OUTCOMES.includes(record.outcome))) {
-        issue(row, "blocked", "Invalid breeding date, status, or outcome.");
+      if (!BREEDING_STATUSES.includes(record.status) || (record.outcome !== undefined && !BREEDING_OUTCOMES.includes(record.outcome))) {
+        issue(row, "blocked", "Invalid breeding status or outcome.");
       }
       if (record.status === "Kindled" && !present(record.kindledDate)) issue(row, "deferred", "Historical kindling date is missing.");
       if (doe && buck) {
-        try { validateBreedingRecord(record); } catch (error) { issue(row, "blocked", error.message); }
+        try { validateBreedingRecord(record); } catch (error) { issue(row, "blocked", error.message, "Invalid breeding record fields"); }
       }
     } else {
-      if (!checks.isValidDate(record.Born) || !allowedDate(record.Bred, checks)) issue(row, "blocked", "Invalid litter birth or breeding date.");
       for (const key of counts) if (has(record, key) && (!Number.isSafeInteger(record[key]) || record[key] < 0)) {
         issue(row, "blocked", `Invalid ${key}.`);
       }
@@ -430,7 +518,7 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
         if (!sire && present(linked.buckTypedId)) record.sireTypedId = linked.buckTypedId;
       }
       if (record.damTypedId && record.sireTypedId && record.Dam && record.Sire) {
-        try { validateLitterRecord(record); } catch (error) { issue(row, "blocked", error.message); }
+        try { validateLitterRecord(record); } catch (error) { issue(row, "blocked", error.message, "Invalid litter record fields"); }
       }
       if (present(safe.Father) || present(safe.Mother)) {
         row.relationships.push({ role: "historical parent names", father: safe.Father ?? null, mother: safe.Mother ?? null });
@@ -493,6 +581,8 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
       exportedAt: backup.exportedAt ?? null,
       variant: source.format === "json" ? "Application JSON backup" : "Repository-known Everbreed headers; external variants unverified" },
     destination, compared: !!cloud, excluded, unmapped, issues,
+    dates: { format: dateFormat, mixed: mixedDates, affectedRecords: dateEvidence },
+    validationReasons: groupReasons(rows),
     limitations: [
       "No writes or merges are available. Create means a preview candidate only.",
       "Authenticated lists include live records only. Hidden tombstone collisions cannot be ruled out.",
@@ -582,7 +672,7 @@ function orderDependencies(rows) {
     const row = ready[i];
     for (const child of dependents.get(row.sourceId) || []) {
       if (["blocked", "conflict", "deferred", "suggested match"].includes(status(row))) {
-        issue(child, "deferred", `Dependency requires review: ${row.label}.`);
+        issue(child, "deferred", `Dependency requires review: ${row.label}.`, "Dependency requires review");
       }
       const remaining = waiting.get(child.sourceId) - 1;
       waiting.set(child.sourceId, remaining);

@@ -92,7 +92,7 @@ test("service worker caches the application shell", async () => {
     assert.ok(worker.includes(`'${asset}'`), `service worker does not cache ${asset}`);
   }
   assert.match(worker, /pathname\.startsWith\('\/api\/'\)/);
-  assert.match(worker, /v4e8b-read-only-import-planner/);
+  assert.match(worker, /v4e8b1-historical-import-preview/);
   for (const asset of ["import-planner.js", "import-planner-ui.js", "rabbit-typed-id.js", "rabbit-record-contract.js", "breeding-litter-contracts.js"]) {
     assert.ok(worker.includes(`'./${asset}'`));
   }

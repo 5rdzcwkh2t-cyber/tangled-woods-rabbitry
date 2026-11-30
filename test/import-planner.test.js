@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
-import { buildImportPreview, parseCsv, parseImportFile, readImportDestination } from "../import-planner.js";
+import { buildImportPreview, historicalDate, parseCsv, parseImportFile, readImportDestination } from "../import-planner.js";
 
 const context = { window: {}, structuredClone };
 for (const file of ["cloud-rabbit-source", "versioned-rabbit-cloud-client", "versioned-breeding-cloud-client", "versioned-litter-cloud-client"]) {
@@ -195,7 +195,7 @@ test("Import page previews locally, compares only on request, and downloads a re
       for (const child of children) child.isConnected = this.isConnected;
     }
     setAttribute() {}
-    addEventListener() {}
+    addEventListener(name, listener) { this[name] = listener; }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
     click() { this.clicked = true; }
     all() { return [this, ...this.children.flatMap(child => child.all())]; }
@@ -238,10 +238,93 @@ test("Import page previews locally, compares only on request, and downloads a re
     assert.equal(report.destination.rabbitryId, "dev-auth-test");
     assert.ok(root.all().filter(element => element.tag === "button")
       .every(element => !/^(Import|Apply|Commit|Replace)/.test(element.textContent)));
+    input.files = [file(JSON.stringify(backup([
+      rabbit("a", "Ambiguous rabbit", "Doe", { DoB: "04/03/2019" }),
+      rabbit("b", "Clear rabbit", "Buck", { DoB: "13/04/2019" })
+    ])), "dates.json")];
+    await input.onchange();
+    assert.ok(get("Ambiguous slash date (1)"));
+    const reason = get("Filter by validation reason").children[0];
+    reason.selectedIndex = 1;
+    reason.value = "Ambiguous slash date";
+    reason.onchange();
+    const detail = get("blocked · rabbit · Ambiguous rabbit").parent;
+    assert.equal(get("deferred · rabbit · Clear rabbit"), undefined);
+    detail.open = true;
+    detail.toggle();
+    assert.ok(get("Review notes"));
+    assert.ok(get("Proposed record"));
+    assert.ok(get("Technical details"));
+    assert.equal(detail.all().some(element => element.tag === "pre"), false);
+    const dateFormat = get("Format for ambiguous slash dates").children[0];
+    dateFormat.value = "dmy";
+    await dateFormat.onchange();
+    assert.ok(get("deferred · rabbit · Ambiguous rabbit"));
+    assert.equal(calls.length, 3);
   } finally {
     for (const [key, descriptor] of Object.entries(original)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];
     }
   }
+});
+
+test("strict calendar handling distinguishes ISO, leap dates, unique slash dates and ambiguity", () => {
+  const parse = (value, format = "unambiguous") => historicalDate(value, format, checks.isValidDate);
+  assert.deepEqual(parse("2020-02-29"), { value: "2020-02-29", kind: "iso" });
+  assert.deepEqual(parse("2/29/2020"), { value: "2020-02-29", kind: "mdy" });
+  assert.deepEqual(parse("29/2/2020", "mdy"), { value: "2020-02-29", kind: "dmy" });
+  assert.deepEqual(parse("4/4/2019"), { value: "2019-04-04", kind: "same" });
+  assert.equal(parse("04/03/2019").value, undefined);
+  assert.equal(parse("04/03/2019", "mdy").value, "2019-04-03");
+  assert.equal(parse("04/03/2019", "dmy").value, "2019-03-04");
+  for (const invalid of ["2019-02-29", "31/04/2020", "2/29/2019", "2019-4-3", "04/03/19", " 04/03/2019", "2020-01-01T00:00:00Z"]) {
+    assert.equal(parse(invalid, "mdy").kind, "invalid");
+  }
+});
+
+test("mixed historical dates retain originals and sold rabbits are proposed as archived", async () => {
+  const input = backup([rabbit("blue", "BlueBelle", "Doe", {
+    DoB: "04/03/2019", Acquired: "07/18/2020", "Status Date": "15/10/2020",
+    Weight: "3 lbs", Status: "sold", Archived: false, "Historical note": "Preserve this"
+  })]);
+  const source = await json(input);
+  const unresolved = await buildImportPreview(source, { checks, cloud: empty });
+  assert.equal(unresolved.dates.mixed, true);
+  assert.equal(unresolved.dates.affectedRecords.ambiguous, 1);
+  assert.equal(unresolved.records[0].classification, "blocked");
+  assert.equal(unresolved.records[0].proposed.DoB, "04/03/2019");
+  assert.ok(unresolved.issues.some(item => /Mixed slash-date/.test(item.message)));
+  for (const [dateFormat, birthday] of [["mdy", "2019-04-03"], ["dmy", "2019-03-04"]]) {
+    const reviewed = await buildImportPreview(source, { checks, cloud: empty, dateFormat });
+    const row = reviewed.records[0];
+    assert.equal(row.classification, "deferred");
+    assert.equal(row.proposed.DoB, birthday);
+    assert.equal(row.proposed.Acquired, "2020-07-18");
+    assert.equal(row.proposed["Status Date"], "2020-10-15");
+    assert.equal(row.proposed.Status, "sold");
+    assert.equal(row.proposed.Archived, true);
+    assert.equal(row.proposed.Weight, "3 lbs");
+    assert.equal(row.proposed.weightHistory, undefined);
+    assert.equal(row.unmapped["Historical note"], "Preserve this");
+    assert.ok(row.mappings.some(item => item.to === "DoB" && item.original === "04/03/2019" && item.value === birthday));
+    assert.equal(row.sourceId, unresolved.records[0].sourceId);
+  }
+  assert.equal(source.collections.rabbit[0].Archived, false);
+});
+
+test("nested history normalizes before validation and reason totals count affected rows once", async () => {
+  const report = await plan(backup([
+    rabbit("valid", "Dated", "Doe", { weightHistory: [{ date: "29/02/2020", ounces: 48 }],
+      kitMilestones: { weaned: "03/03/2020" }, WeanedDate: "2020-03-03" }),
+    rabbit("bad", "Impossible", "Doe", { DoB: "31/04/2020", Acquired: "31/06/2020" }),
+    rabbit("other", "Also impossible", "Doe", { DoB: "2021-02-29" })
+  ]));
+  const dated = byLabel(report, "Dated");
+  assert.equal(dated.classification, "create");
+  assert.equal(dated.proposed.weightHistory[0].date, "2020-02-29");
+  assert.equal(dated.proposed.kitMilestones.weaned, "2020-03-03");
+  assert.ok(dated.mappings.some(item => item.to === "weightHistory[0].date" && item.original === "29/02/2020"));
+  assert.deepEqual(report.validationReasons.find(item => item.reason === "Invalid calendar date"),
+    { reason: "Invalid calendar date", count: 2 });
 });
