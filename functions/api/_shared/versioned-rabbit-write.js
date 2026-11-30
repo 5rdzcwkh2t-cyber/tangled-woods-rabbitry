@@ -62,7 +62,7 @@ export async function authorize(env, rabbitryId, subject, write = true) {
   return { role: membership.role };
 }
 
-async function boundedRequestText(request) {
+export async function boundedRequestText(request) {
   const declared = request.headers.get("Content-Length");
   if (/^\d+$/.test(declared || "") && Number(declared) > MAX_REQUEST_BYTES) {
     return { tooLarge: true };

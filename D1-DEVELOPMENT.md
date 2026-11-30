@@ -79,3 +79,13 @@ The JPEG limit is 2 MiB, 2048 pixels per edge, and 4 million pixels. The server 
 
 Database and object backups must be coordinated. For inventory or cleanup, preserve all objects referenced by retained revisions, including tombstones. Abandoned ledger entries are tracked and require an explicit retention and cleanup policy before physical deletion.
 
+## Historical litters
+
+Migration `010_historical_litter_versions.sql` adds a separate append-only table, a source identity index, and revision guards. It leaves migrations 004–009 and their operational tables and triggers intact. Historical IDs are separate from operational litter typed IDs. These records cannot claim a breeding, accept kit links through the operational API, or be deleted through either litter API.
+
+The development endpoint `/api/test-historical-litters` requires Access and rabbitry membership. GET takes `rabbitryId`, optionally `historicalId` and `revision` for detail or history, or `after` for paginated current records. POST requires same-origin owner, admin, or editor access. Supply `rabbitryId`, a UUID v4 `operationId`, a `source` containing `system`, typed source `id`, and original file SHA-256 `fingerprint`, and a `record` with historical fields. A revision also requires `baseRevision` and the original source provenance.
+
+Dates use `dates.born` or `dates.bred` with an exact `original` string and optional explicitly reviewed calendar `iso` date. `totals` uses the existing litter count field names. `parents.dam` and `parents.sire` accept names and source IDs as snapshots. Additional nonfinancial JSON belongs in `historicalFields`. Labelled financial fields are rejected recursively. Review any free text separately for information that should be excluded.
+
+The same authorized subject can retry the same operation and payload and receive the saved revision, including after a later edit. The tenant, source system, and typed source ID together prevent duplicate initial writes across different files. This does not establish that two different source identities describe the same biological litter. The preview planner does not call this write endpoint.
+
