@@ -1323,6 +1323,7 @@
     window.nav("Rabbits");
     if (!await controller.selectCloud() || page !== "Rabbits") return false;
     const state = controller.getState();
+    if (typedId === undefined) return state.source === "cloud";
     const entry = state.records.find(record => record.metadata.typedId === typedId);
     if (state.source !== "cloud" || !entry) return false;
     controller.selectRecord(entry);

@@ -270,10 +270,29 @@
     if (state.source === "cloud") renderCloud(state); else { const view = document.getElementById("view"); if (view) { view.prepend(controls(state)); const old = document.getElementById("twCreateTestLitter"); old?.remove(); } }
     return result;
   };
+  let openVersion = 0;
   window.nav = function (target, ...args) {
-    if (target !== "Litters") { initialized = false; viewMode = "list"; draft = null; controller.reset(); }
+    if (target !== "Litters") { openVersion++; initialized = false; viewMode = "list"; draft = null; controller.reset(); }
     return priorNav.call(this, target, ...args);
   };
   const style = node("style"); style.textContent = ".tw-litter-source-controls,.tw-litter-actions{display:flex;gap:.6rem;flex-wrap:wrap}.tw-litter-list{display:grid;gap:.75rem;margin-top:1rem}.tw-litter-list button{text-align:left;width:100%;min-height:48px}.tw-litter-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}.tw-litter-form h3,.tw-litter-form p,.tw-litter-form .tw-litter-actions,.tw-litter-form label:last-of-type{grid-column:1/-1}.tw-litter-form input,.tw-litter-form select,.tw-litter-form textarea{width:100%;min-height:44px}.tw-litter-error{color:#8b1e1e}@media(max-width:760px){.tw-litter-form{grid-template-columns:1fr}.tw-litter-source-controls{width:100%}.tw-litter-source-controls button{flex:1;min-height:48px}}"; document.head.append(style);
+  window.twCloudLitterSource.openRecord = async function (typedId) {
+    const version = ++openVersion;
+    initialized = true;
+    viewMode = "list";
+    draft = null;
+    window.nav("Litters");
+    await controller.selectCloud();
+    const state = controller.getState();
+    if (version !== openVersion || page !== "Litters" || state.source !== "cloud" || state.status !== "ready") return false;
+    if (typedId === undefined) return true;
+    const entry = state.litters.find(item => item.metadata.typedId === typedId);
+    if (!entry) return false;
+    controller.selectRecord(entry);
+    viewMode = "detail";
+    window.render();
+    return true;
+  };
+
   if (typeof page !== "undefined" && page === "Litters") window.render();
 })();

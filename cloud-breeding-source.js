@@ -463,11 +463,32 @@
     return result;
   };
 
+  let openVersion = 0;
   window.nav = function (target) {
     if (target !== "Breeding") {
+      openVersion++;
       initialized = false; viewMode = "list"; draft = null; controller.reset();
     }
     return priorNav.apply(this, arguments);
+  };
+
+  window.twCloudBreedingSource.openRecord = async function (typedId) {
+    if (localCloudMode()) return false;
+    const version = ++openVersion;
+    initialized = true;
+    viewMode = "list";
+    draft = null;
+    window.nav("Breeding");
+    await controller.selectCloud();
+    const state = controller.getState();
+    if (version !== openVersion || page !== "Breeding" || state.source !== "cloud" || state.status !== "ready") return false;
+    if (typedId === undefined) return true;
+    const entry = state.breedings.find(item => item.metadata.typedId === typedId);
+    if (!entry) return false;
+    controller.selectRecord(entry);
+    viewMode = "detail";
+    window.render();
+    return true;
   };
 
   if (page === "Breeding") window.render();
