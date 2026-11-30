@@ -4,6 +4,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import { buildImportPreview, historicalDate, parseCsv, parseImportFile, readImportDestination } from "../import-planner.js";
+import { APPROVAL, importSha, makeExecutionDraft } from "../controlled-import-plan.js";
+import { validateApprovedPlan } from "../functions/api/_shared/controlled-import-contract.js";
 
 const context = { window: {}, structuredClone };
 for (const file of ["cloud-rabbit-source", "versioned-rabbit-cloud-client", "versioned-breeding-cloud-client", "versioned-litter-cloud-client"]) {
@@ -66,6 +68,31 @@ test("historical Everbreed litters distinguish zero from blank and defer unlinke
   assert.equal(Object.hasOwn(byLabel(report, "Blank").proposed, "Total Kits"), false);
   assert.ok(report.records.every(row => row.classification === "deferred" && row.dependencies.length === 0));
   assert.ok(report.records.every(row => row.issues.some(item => /No verified breeding/.test(item.message))));
+});
+
+test("compared planner results produce valid approval payloads for standalone rabbits and historical litters", async () => {
+  const report = await plan(backup([rabbit("dam", "Test Dam", "Doe", { Weight: "3 lbs", HistoricalNote: "keep" })], {
+    litters: [{ _id: "history", Name: "Test Historical Litter", Born: "03/04/2019", Dam: "Test Dam", "Total Kits": "0" }]
+  }));
+  const { items } = makeExecutionDraft(report);
+  assert.deepEqual(items.map(item => item.kind), ["rabbit", "historical-litter"]);
+  assert.equal(items[0].record.Weight, "3 lbs");
+  assert.equal(items[0].historicalFields.unmapped.HistoricalNote, "keep");
+  assert.equal(items[1].record.totals["Total Kits"], "0");
+  assert.deepEqual(items[1].record.dates.born, { original: "03/04/2019" });
+  const approved = { version: 1, sourceFingerprint: report.source.sha256, items };
+  assert.deepEqual(await validateApprovedPlan(approved, APPROVAL, await importSha(approved)), approved);
+});
+
+test("the execution plan uses the same fallback identity the preview checks for rows without a source ID", async () => {
+  const report = await plan(backup([{ Name: "Test ID-less rabbit", Sex: "Doe", oldFields: { USDPrice: 15, coat: "Rex" } }]));
+  const [row] = report.records;
+  const [item] = makeExecutionDraft(report).items;
+  assert.equal(row.sourceRecordId, null);
+  assert.match(row.proposed._id, /^import-rabbit-/);
+  assert.equal(item.source.id, row.proposed._id);
+  assert.deepEqual(item.historicalFields.unmapped.oldFields, { coat: "Rex" });
+  assert.match(JSON.stringify(row.excluded), /USDPrice/);
 });
 
 test("cloud comparison distinguishes exact, suggested, ambiguous and conflicting records", async () => {

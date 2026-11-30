@@ -1,4 +1,5 @@
 import { parseImportFile, buildImportPreview, readImportDestination } from "./import-planner.js";
+import { mountControlledImport } from "./controlled-import-ui.js";
 
 const priorRender = window.render;
 const rabbit = window.twVersionedRabbitClient;
@@ -29,16 +30,17 @@ function disclosure(label, value) {
   });
   return details;
 }
-function download(report) {
+function downloadJson(report, filename) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
   const link = create("a");
   link.href = url;
-  link.download = `rabbitry-migration-preview-${report.source.sha256.slice(0, 12)}.json`;
+  link.download = filename;
   document.body.append(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
+const download = report => downloadJson(report, `rabbitry-migration-preview-${report.source.sha256.slice(0, 12)}.json`);
 
 function readableValue(value) {
   if (value === null || value === undefined || value === "") return "Not recorded";
@@ -257,6 +259,14 @@ function mount(view) {
   const status = create("p");
   status.setAttribute("role", "status");
   const report = create("div");
+  const execution = destination ? create("section", undefined, "card tw-controlled-import") : null;
+  const controlled = execution ? mountControlledImport(execution, {
+    destination, download: job => downloadJson(job, `rabbitry-import-results-${job.jobId}.json`)
+  }) : null;
+  function displayReport(result) {
+    showReport(report, result, actions);
+    controlled?.setPreview(result);
+  }
   let source, cloudSnapshot, generation = 0;
   const dateChoices = new Map(), duplicateChoices = new Map();
   const options = () => ({
@@ -283,12 +293,13 @@ function mount(view) {
     if (!source) return;
     const version = ++generation;
     abort?.abort();
+    controlled?.setPreview(null);
     compare.disabled = true;
     status.textContent = "Updating preview…";
     try {
       const result = await buildImportPreview(source, options());
       if (version !== generation || !panel.isConnected) return;
-      showReport(report, result, actions);
+      displayReport(result);
       status.textContent = "Preview updated. No records were changed.";
     } catch (error) {
       if (version === generation && panel.isConnected) status.textContent = error.message;
@@ -302,6 +313,7 @@ function mount(view) {
     const controller = new AbortController();
     abort?.abort();
     abort = controller;
+    controlled?.setPreview(null);
     compare.disabled = true;
     status.textContent = "Reading authenticated development records…";
     const current = source;
@@ -312,14 +324,14 @@ function mount(view) {
       const result = await buildImportPreview(current, { ...options(), cloud });
       if (version !== generation || !panel.isConnected) return;
       cloudSnapshot = cloud;
-      showReport(report, result, actions);
+      displayReport(result);
       status.textContent = "Cloud comparison complete.";
     } catch {
       if (version !== generation || !panel.isConnected) return;
       cloudSnapshot = undefined;
       const result = await buildImportPreview(current, options());
       if (version !== generation || !panel.isConnected) return;
-      showReport(report, result, actions);
+      displayReport(result);
       status.textContent = "Cloud comparison could not be completed. Check your connection and Cloudflare Access session.";
     } finally {
       if (version === generation && panel.isConnected) compare.disabled = false;
@@ -337,6 +349,7 @@ function mount(view) {
     duplicateChoices.clear();
     compare.disabled = true;
     report.replaceChildren();
+    controlled?.setPreview(null);
     const selected = file.files[0];
     if (!selected) { status.textContent = ""; return; }
     status.textContent = "Validating source file…";
@@ -346,7 +359,7 @@ function mount(view) {
       if (version !== generation || !panel.isConnected) return;
       source = parsed;
       compare.disabled = !destination;
-      showReport(report, result, actions);
+      displayReport(result);
       status.textContent = "Local preview ready.";
     } catch (error) {
       if (version === generation && panel.isConnected) status.textContent = error instanceof SyntaxError
@@ -361,6 +374,7 @@ function mount(view) {
     formatLabel, fileLabel, dateLabel, create("p", "Unambiguous slash dates are converted to ISO. Review mixed-format files before choosing how to interpret ambiguous dates.", "muted"),
     compare, status);
   panel.append(create("h2", "Import planner"), picker, report);
+  if (execution) panel.append(execution);
   view.replaceChildren(panel);
   return panel;
 }

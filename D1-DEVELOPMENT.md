@@ -89,3 +89,15 @@ Dates use `dates.born` or `dates.bred` with an exact `original` string and optio
 
 The same authorized subject can retry the same operation and payload and receive the saved revision, including after a later edit. The tenant, source system, and typed source ID together prevent duplicate initial writes across different files. This does not establish that two different source identities describe the same biological litter. The preview planner does not call this write endpoint.
 
+## Controlled import execution
+
+Migration `011_controlled_import_jobs.sql` adds immutable approvals and append-only per-record receipts. Review and back up the development database before applying it. Review retention and access to approved plans as well because they contain selected nonfinancial record data and cannot be edited or deleted through the application.
+
+The approving subject must retain development write membership to read or run a job. Other members cannot resume it. The API verifies the stored checksum before reporting status or executing. The application has no job transfer, cancellation, or purge workflow, so database-level access and backup retention need an explicit owner before rollout.
+
+File inspection and cloud comparison remain read-only. After comparison, a user selects eligible records, reviews the exact JSON and SHA-256, and explicitly saves approval. That action sends the selected plan to the server and stores it without creating records. A separate action starts each batch. An approved plan can include up to 50 records and 200 KiB. Each run processes up to five records, with one atomic transaction per record and receipt.
+
+The development endpoint `/api/test-controlled-import` requires Access and development rabbitry write membership. Same-origin POST `approve` validates the plan and saves it under the approving account and rabbitry. POST `run` takes the job ID and next ordinal. GET takes `rabbitryId` and `jobId` and returns committed results. If a run is interrupted, check the saved cursor before continuing. A repeated approval with the same digest returns the saved job. Source identities and destination checks guard against duplicate creates across jobs.
+
+Execution covers standalone rabbit profiles and unlinked historical litters. Historical parent snapshots can depend on selected rabbits without creating live pedigree or kit links. Unresolved historical litter dates can be retained as originals without an ISO date. Linked litters, breedings, individual kits, live pedigree links, photographs, and unresolved rabbit dates stay in preview. Fingerprints identify source bytes, and the approval digest binds the selected plan. Neither establishes that two different source identities refer to different animals. Labelled financial fields are excluded, and free text needs human review.
+

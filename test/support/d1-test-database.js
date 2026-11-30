@@ -45,6 +45,21 @@ class D1DatabaseAdapter {
   prepare(sql) {
     return new D1PreparedStatement(this.database.prepare(sql));
   }
+
+  async batch(statements) {
+    this.database.exec("SAVEPOINT d1_test_batch;");
+    try {
+      // Execute the bound statements synchronously in one transaction.
+      const results = statements.map(({ statement, values }) => ({
+        success: true, meta: { changes: Number(statement.run(...values).changes) }
+      }));
+      this.database.exec("RELEASE d1_test_batch;");
+      return results;
+    } catch (error) {
+      this.database.exec("ROLLBACK TO d1_test_batch; RELEASE d1_test_batch;");
+      throw error;
+    }
+  }
 }
 
 export async function createTestDatabase({ through = Infinity } = {}) {
