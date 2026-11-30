@@ -98,3 +98,41 @@ export function makeExecutionDraft(report) {
   }
   return { items, omitted };
 }
+
+export const IMPORT_READINESS = {
+  ready: "Ready to import",
+  historical: "Ready with historical warnings",
+  manual: "Manual review required",
+  unsupported: "Unsupported record type",
+  imported: "Already imported"
+};
+
+export function summarizeImportReadiness(report, draft = makeExecutionDraft(report)) {
+  const items = new Map((draft?.items ?? []).map(item => [item.key, item]));
+  const counts = { eligible: items.size, archived: 0, active: 0, unresolvedDates: 0 };
+  const labels = Object.fromEntries(Object.values(IMPORT_READINESS).map(label => [label, 0]));
+  const records = report.records.map(row => {
+    const item = items.get(row.sourceId);
+    let readiness;
+    if (item) {
+      const unresolved = row.dateFields?.some(field => field.proposed === null) ?? false;
+      if (item.kind === "rabbit") counts[item.record.Archived === true ? "archived" : "active"]++;
+      if (unresolved) counts.unresolvedDates++;
+      readiness = unresolved || item.kind === "historical-litter" || item.record.Archived === true ||
+        Object.keys(row.unmapped).length || row.issues.some(issue =>
+          issue.level !== "info" || issue.reason === "Undated profile weight preserved")
+        ? IMPORT_READINESS.historical : IMPORT_READINESS.ready;
+    } else if (row.classification === "already present" || row.previouslyImported) {
+      readiness = IMPORT_READINESS.imported;
+    } else if ((row.type !== "rabbit" && (row.type !== "litter" || !row.historicalLitter)) ||
+        (row.type === "rabbit" && (row.relationships.some(link => link.target) ||
+          row.mappings.some(mapping => mapping.to === "relationship review" && mapping.value != null && mapping.value !== "")))) {
+      readiness = IMPORT_READINESS.unsupported;
+    } else {
+      readiness = IMPORT_READINESS.manual;
+    }
+    labels[readiness]++;
+    return { ...row, readiness };
+  });
+  return { counts, labels, records };
+}

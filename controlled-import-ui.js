@@ -51,7 +51,7 @@ export function mountControlledImport(panel, { destination, fetchImpl, download 
     control.type = "button"; control.onclick = action;
     return control;
   };
-  let preview = null, reviewed = null, job = null, busy = false, needsStatus = false;
+  let preview = null, draft = null, selecting = null, reviewed = null, job = null, busy = false, needsStatus = false;
   const client = createImportJobClient(destination.rabbitryId, fetchImpl);
   const review = node("div"), progress = node("div");
   const status = node("p"); status.setAttribute("role", "status");
@@ -80,7 +80,7 @@ export function mountControlledImport(panel, { destination, fetchImpl, download 
       resume.value = job.jobId;
       status.textContent = "Saved job status confirmed.";
     } catch (error) { status.textContent = error.message; }
-    finally { busy = false; open.disabled = !preview; lookup.disabled = false; drawProgress(); }
+    finally { busy = false; open.disabled = !draft?.items.length; lookup.disabled = false; drawProgress(); }
   }
   function drawProgress() {
     progress.replaceChildren();
@@ -102,7 +102,9 @@ export function mountControlledImport(panel, { destination, fetchImpl, download 
   }
   function showSelection() {
     if (busy || !preview) return;
-    const report = preview, draft = makeExecutionDraft(report);
+    const report = preview;
+    const selectionToken = Symbol();
+    selecting = selectionToken;
     reviewed = null;
     review.replaceChildren();
     if (!draft?.items.length) {
@@ -138,10 +140,10 @@ export function mountControlledImport(panel, { destination, fetchImpl, download 
     bulk.disabled = !draft.items.some(item => item.kind === "rabbit");
     review.append(node("h4", "Select records for approval"),
       node("p", `Destination: development rabbitry ${destination.rabbitryId} · source SHA-256 ${report.source.sha256}`),
-      node("p", `${draft.items.length} eligible · ${draft.omitted.length} excluded or deferred · choose up to ${MAX_IMPORT_ITEMS} per job.`),
+      node("p", `${draft.items.length} eligible · ${draft.omitted.length} outside this selection · choose up to ${MAX_IMPORT_ITEMS} per job.`),
       node("p", "Preserved historical fields travel with the selected rabbits. Blank dates remain unset and can be reviewed in the rabbit editor."),
       bulk, selection, button("Review selected plan", async () => {
-        if (report !== preview) return;
+        if (report !== preview || selecting !== selectionToken || busy) return;
         const items = selectedItems();
         const selectedKeys = new Set(items.map(item => item.key));
         if (items.some(item => item.dependsOn.some(key => !selectedKeys.has(key)))) {
@@ -154,7 +156,8 @@ export function mountControlledImport(panel, { destination, fetchImpl, download 
           return;
         }
         const digest = await importSha(plan);
-        if (report !== preview || !panel.isConnected) return;
+        if (report !== preview || selecting !== selectionToken || !panel.isConnected || busy) return;
+        selecting = null;
         const confirmation = { plan, digest };
         reviewed = confirmation;
         const consent = node("input"); consent.type = "checkbox";
@@ -164,8 +167,13 @@ export function mountControlledImport(panel, { destination, fetchImpl, download 
         details.append(node("summary", "Exact approved JSON plan"), node("pre", JSON.stringify(plan, null, 2)));
         const approve = button("Save explicit approval", async () => {
           if (reviewed !== confirmation || report !== preview || !consent.checked || busy) return;
+          consent.disabled = approve.disabled = true;
           await perform(() => client.approve(plan, digest));
           if (job?.planSha256 === digest) { reviewed = null; review.replaceChildren(); }
+          else if (reviewed === confirmation) {
+            consent.disabled = false;
+            approve.disabled = !consent.checked;
+          }
         });
         approve.disabled = true;
         consent.onchange = () => { approve.disabled = !consent.checked; };
@@ -174,13 +182,16 @@ export function mountControlledImport(panel, { destination, fetchImpl, download 
         review.replaceChildren(node("h4", "Confirm this create-only plan"),
           node("p", `${items.length} records · plan SHA-256 ${digest}. Saving approval stores the plan. A separate action runs each batch.`),
           ...(pending || archived ? [node("p", `${pending} rabbits with blank historical profile dates · ${archived} archived rabbits.`)] : []),
-          details, label, approve, button("Back to selection", showSelection));
+          details, node("p", "Check the confirmation box to enable Save explicit approval."),
+          label, approve, button("Back to selection", showSelection));
       }));
   }
-  return { setPreview(report) {
+  return { setPreview(report, executionDraft = report ? makeExecutionDraft(report) : null) {
     preview = report?.compared ? report : null;
+    draft = preview ? executionDraft : null;
+    selecting = null;
     reviewed = null;
     review.replaceChildren();
-    open.disabled = busy || !preview;
+    open.disabled = busy || !draft?.items.length;
   } };
 }

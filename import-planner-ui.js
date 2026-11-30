@@ -1,5 +1,6 @@
-import { parseImportFile, buildImportPreview, readImportDestination } from "./import-planner.js";
+import { parseImportFile, buildImportPreview, MAX_IMPORT_REVIEW_BYTES, readImportDestination, readSavedImportReview } from "./import-planner.js";
 import { mountControlledImport } from "./controlled-import-ui.js";
+import { makeExecutionDraft, summarizeImportReadiness } from "./controlled-import-plan.js";
 
 const priorRender = window.render;
 const rabbit = window.twVersionedRabbitClient;
@@ -51,7 +52,7 @@ function readableValue(value) {
 
 function recordDetails(row, actions) {
   const details = create("details");
-  details.append(create("summary", `${row.classification} · ${row.type} · ${row.label}`));
+  details.append(create("summary", `${row.readiness} · ${row.type} · ${row.label}`));
   details.addEventListener("toggle", () => {
     if (!details.open || details.children.length !== 1) return;
     if (row.issues.length) {
@@ -104,11 +105,11 @@ function recordDetails(row, actions) {
 }
 
 function duplicateReview(report, actions) {
-  const review = create("section", undefined, "card");
-  review.append(create("h3", "Duplicate identity review"),
+  const review = create("div");
+  review.append(create("h4", `Duplicate groups (${report.duplicateGroups.length})`),
     create("p", "Choices record your intent in this preview. Selecting an existing record does not merge fields or redirect relationships."));
   const hard = new Set(report.duplicateGroups.filter(group => group.hard).flatMap(group => group.sources.map(row => row.reviewId)));
-  const choices = new Map(report.resolutions.duplicates.map(choice => [choice.record, choice]));
+  const choices = new Map([...report.unappliedResolutions.duplicates, ...report.resolutions.duplicates].map(choice => [choice.record, choice]));
   for (const group of report.duplicateGroups) {
     const box = create("details");
     box.append(create("summary", `${group.reason} · ${group.sources.map(row => row.label).join(", ")}`));
@@ -141,7 +142,10 @@ function duplicateReview(report, actions) {
             const candidate = value.startsWith("existing:") ? group.candidates[Number(value.slice(9))] : null;
             return actions.duplicate(item.reviewId, candidate ? "existing" : value, candidate?.typedId);
           }));
-          if (current) card.append(create("p", `Current decision: ${current.action}${current.target ? ` · ${current.target}` : ""}`));
+          if (current) {
+            const applied = report.resolutions.duplicates.includes(current);
+            card.append(create("p", `${applied ? "Current decision" : "Saved decision not applied"} · ${current.action}`));
+          }
         }
         columns.append(card);
       }
@@ -152,9 +156,46 @@ function duplicateReview(report, actions) {
   return review;
 }
 
-function showReport(container, report, actions) {
+function manualReview(report, records, actions) {
+  const queue = create("section", undefined, "card");
+  queue.append(create("h3", "Manual review queue"));
+  const chronology = records.filter(row => row.issues.some(issue => issue.reason === "Questionable chronology"));
+  if (report.duplicateGroups.length) queue.append(duplicateReview(report, actions));
+  if (chronology.length) {
+    const dates = create("details");
+    dates.append(create("summary", `Chronology warnings (${chronology.length})`));
+    dates.addEventListener("toggle", () => {
+      if (!dates.open || dates.children.length !== 1) return;
+      paginateRecords(dates, chronology, actions);
+    });
+    queue.append(dates);
+  }
+  if (!report.duplicateGroups.length && !chronology.length) queue.append(create("p", "No duplicate groups or chronology warnings."));
+  return queue;
+}
+
+function paginateRecords(container, rows, actions) {
+  let offset = 0;
+  const more = button("Show more records", appendPage);
+  function appendPage() {
+    more.remove();
+    for (const row of rows.slice(offset, offset + 50)) container.append(recordDetails(row, actions));
+    offset += 50;
+    if (offset < rows.length) container.append(more);
+  }
+  if (!rows.length) container.append(create("p", "No records in this view.", "muted"));
+  appendPage();
+}
+
+function showReport(container, report, readiness, actions) {
   const counts = create("dl", undefined, "tw-import-counts");
-  for (const [label, count] of Object.entries({ ...report.counts, ...report.classifications })) {
+  for (const [label, count] of [
+    ["Eligible records", readiness.counts.eligible],
+    ["Eligible archived rabbits", readiness.counts.archived],
+    ["Eligible active rabbits", readiness.counts.active],
+    ["Eligible records with unresolved dates", readiness.counts.unresolvedDates],
+    ...Object.entries(readiness.labels)
+  ]) {
     const cell = create("div");
     cell.append(create("dt", label), create("dd", String(count)));
     counts.append(cell);
@@ -164,16 +205,21 @@ function showReport(container, report, actions) {
     create("p", `Source: ${report.source.name} · ${report.source.variant}`),
     create("p", `SHA-256: ${report.source.sha256}`),
     create("p", report.compared ? `Compared with development rabbitry ${report.destination.rabbitryId}.`
-      : "Destination has not been compared. Potential creates are deferred."),
-    counts, button("Download preview report", () => download(report)));
+      : "Compare with authenticated development records to check import readiness."),
+    create("p", `${report.records.length} source records · ${Object.entries(report.counts).filter(([, n]) => n)
+      .map(([type, n]) => `${type} ${n}`).join(" · ") || "No records"}`),
+    counts, button("Download preview report", () => download({ ...report,
+      readiness: { counts: readiness.counts, labels: readiness.labels }, records: readiness.records })));
   const progress = report.progress;
   summary.append(create("h4", "Resolution progress"), create("p",
     `${progress.dateOverrides} date overrides · ${progress.pendingDateFields} unresolved date fields · ` +
-    `${progress.reviewedDuplicates} of ${progress.duplicateRecords} duplicate records reviewed · ${progress.historicalLitters} historical litters deferred`));
+    `${progress.reviewedDuplicates} of ${progress.duplicateRecords} duplicate records reviewed`));
   const notices = [...report.limitations, ...report.issues.map(({ message }) => message)];
   if (progress.pendingDateFields) {
     notices.push("Review unresolved dates in record details. You can choose a bulk slash convention or override individual fields.");
   }
+  const pendingChoices = report.unappliedResolutions.dates.length + report.unappliedResolutions.duplicates.length;
+  if (pendingChoices) notices.push(`${pendingChoices} saved review decisions could not be applied to this preview.`);
   const warnings = create("ul");
   for (const notice of notices) warnings.append(create("li", notice));
   summary.append(warnings, disclosure(`Excluded financial fields (${report.excluded.length +
@@ -192,7 +238,7 @@ function showReport(container, report, actions) {
     list.append(reasons);
   }
   const filter = create("select");
-  for (const value of ["All classifications", ...Object.keys(report.classifications)]) {
+  for (const value of ["All readiness categories", ...Object.keys(readiness.labels)]) {
     filter.append(create("option", value));
   }
   const label = create("label", "Filter records");
@@ -210,24 +256,13 @@ function showReport(container, report, actions) {
   list.append(label, reasonLabel, records);
   function displayPage() {
     records.replaceChildren();
-    const matching = report.records.filter(row => (filter.selectedIndex === 0 || row.classification === filter.value) &&
+    const matching = readiness.records.filter(row => (filter.selectedIndex === 0 || row.readiness === filter.value) &&
       (reason.selectedIndex === 0 || row.issues.some(item => item.reason === reason.value && item.level !== "info")));
-    let offset = 0;
-    const more = button("Show more records", appendPage);
-    function appendPage() {
-      more.remove();
-      for (const row of matching.slice(offset, offset + 50)) {
-        records.append(recordDetails(row, actions));
-      }
-      offset += 50;
-      if (offset < matching.length) records.append(more);
-    }
-    if (!matching.length) records.append(create("p", "No records in this view.", "muted"));
-    appendPage();
+    paginateRecords(records, matching, actions);
   }
   filter.onchange = reason.onchange = displayPage;
   displayPage();
-  container.replaceChildren(summary, ...(report.duplicateGroups.length ? [duplicateReview(report, actions)] : []), list);
+  container.replaceChildren(summary, manualReview(report, readiness.records, actions), list);
 }
 
 function mount(view) {
@@ -264,8 +299,9 @@ function mount(view) {
     destination, download: job => downloadJson(job, `rabbitry-import-results-${job.jobId}.json`)
   }) : null;
   function displayReport(result) {
-    showReport(report, result, actions);
-    controlled?.setPreview(result);
+    const draft = makeExecutionDraft(result);
+    showReport(report, result, summarizeImportReadiness(result, draft), actions);
+    controlled?.setPreview(result, draft);
   }
   let source, cloudSnapshot, generation = 0;
   const dateChoices = new Map(), duplicateChoices = new Map();
@@ -273,6 +309,44 @@ function mount(view) {
     checks, destination, cloud: cloudSnapshot, dateFormat: dateFormat.value,
     resolutions: { sourceSha256: source.sha256, dates: [...dateChoices.values()], duplicates: [...duplicateChoices.values()] }
   });
+  const saveReview = button("Save review decisions", () => {
+    if (!source) return;
+    const saved = { version: 1, kind: "rabbitry-import-review", sourceSha256: source.sha256, sourceFormat: source.format,
+      dateFormat: dateFormat.value, dates: [...dateChoices.values()], duplicates: [...duplicateChoices.values()] };
+    if (new Blob([JSON.stringify(saved, null, 2)]).size > MAX_IMPORT_REVIEW_BYTES) {
+      status.textContent = "This review exceeds the 2 MiB limit for a reopening file.";
+      return;
+    }
+    downloadJson(saved, `rabbitry-import-review-${source.sha256.slice(0, 12)}.json`);
+  });
+  const reviewFile = create("input");
+  reviewFile.type = "file";
+  reviewFile.accept = ".json,application/json";
+  const reviewLabel = create("label", "Reopen review decisions");
+  reviewLabel.append(reviewFile);
+  saveReview.disabled = reviewFile.disabled = dateFormat.disabled = true;
+  reviewFile.onchange = async () => {
+    const selected = reviewFile.files[0];
+    reviewFile.value = "";
+    if (!selected || !source) return;
+    const current = source;
+    const version = generation;
+    try {
+      const saved = await readSavedImportReview(selected, current, checks.isValidDate);
+      if (version !== generation || !panel.isConnected) return;
+      dateFormat.value = saved.dateFormat;
+      dateChoices.clear();
+      duplicateChoices.clear();
+      for (const [key, choice] of saved.dates) dateChoices.set(key, choice);
+      for (const [key, choice] of saved.duplicates) duplicateChoices.set(key, choice);
+      cloudSnapshot = undefined;
+      await rebuild("Review decisions restored. Compare with cloud records before preparing an approval.");
+    } catch {
+      if (version === generation && panel.isConnected) {
+        status.textContent = "Could not reopen these decisions. Choose a valid review file saved for this source fingerprint and format.";
+      }
+    }
+  };
   const actions = {
     date(record, field, value) {
       const key = JSON.stringify([record, field]);
@@ -289,7 +363,7 @@ function mount(view) {
       return rebuild();
     }
   };
-  async function rebuild() {
+  async function rebuild(message = "Preview updated. No records were changed.") {
     if (!source) return;
     const version = ++generation;
     abort?.abort();
@@ -300,7 +374,7 @@ function mount(view) {
       const result = await buildImportPreview(source, options());
       if (version !== generation || !panel.isConnected) return;
       displayReport(result);
-      status.textContent = "Preview updated. No records were changed.";
+      status.textContent = message;
     } catch (error) {
       if (version === generation && panel.isConnected) status.textContent = error.message;
     } finally {
@@ -347,6 +421,8 @@ function mount(view) {
     cloudSnapshot = undefined;
     dateChoices.clear();
     duplicateChoices.clear();
+    dateFormat.value = "unambiguous";
+    saveReview.disabled = reviewFile.disabled = dateFormat.disabled = true;
     compare.disabled = true;
     report.replaceChildren();
     controlled?.setPreview(null);
@@ -358,6 +434,7 @@ function mount(view) {
       const result = await buildImportPreview(parsed, { checks, destination, dateFormat: dateFormat.value });
       if (version !== generation || !panel.isConnected) return;
       source = parsed;
+      saveReview.disabled = reviewFile.disabled = dateFormat.disabled = false;
       compare.disabled = !destination;
       displayReport(result);
       status.textContent = "Local preview ready.";
@@ -367,12 +444,13 @@ function mount(view) {
     }
   }
   file.onchange = format.onchange = preview;
-  dateFormat.onchange = rebuild;
+  dateFormat.onchange = () => rebuild();
   picker.append(create("p", "Preview migration candidates without changing the source file, local records, or cloud records."),
     create("p", destination ? `Destination: ${destination.environment} · ${destination.rabbitryId}`
       : "Cloud comparison is available only on development Preview."),
     formatLabel, fileLabel, dateLabel, create("p", "Unambiguous slash dates are converted to ISO. Review mixed-format files before choosing how to interpret ambiguous dates.", "muted"),
-    compare, status);
+    compare, saveReview, reviewLabel,
+    create("p", "Save decisions to a local JSON file. To reopen them, select the original source first.", "muted"), status);
   panel.append(create("h2", "Import planner"), picker, report);
   if (execution) panel.append(execution);
   view.replaceChildren(panel);

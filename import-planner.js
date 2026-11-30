@@ -381,6 +381,22 @@ function reviewChoices(source, resolutions, isValidDate) {
   return { dates, duplicates };
 }
 
+export const MAX_IMPORT_REVIEW_BYTES = 2 * 1024 * 1024;
+export async function readSavedImportReview(file, source, isValidDate) {
+  if (file.size > MAX_IMPORT_REVIEW_BYTES) throw new Error("Review decisions exceed the 2 MiB file limit.");
+  const review = JSON.parse(await file.text());
+  if (!object(review) || review.version !== 1 || review.kind !== "rabbitry-import-review" ||
+      Object.keys(review).some(key => !["version", "kind", "sourceSha256", "sourceFormat", "dateFormat", "dates", "duplicates"].includes(key)) ||
+      !["unambiguous", "mdy", "dmy"].includes(review.dateFormat) ||
+      !Array.isArray(review.dates) || !Array.isArray(review.duplicates)) {
+    throw new Error("Choose a valid import review decisions file.");
+  }
+  if (review.sourceSha256 !== source.sha256 || review.sourceFormat !== source.format) {
+    throw new Error("These review decisions belong to a different source file or format.");
+  }
+  return { dateFormat: review.dateFormat, ...reviewChoices(source, review, isValidDate) };
+}
+
 function groupReasons(rows) {
   const groups = new Map();
   for (const row of rows) {
@@ -675,6 +691,14 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
       for (const entry of cloudRabbitNames.get(orderedText(display(row.proposed))) || []) candidates.add(entry);
     }
     const matches = exact.length ? exact : [...candidates];
+    if (row.type === "rabbit") {
+      const system = source.format === "json" ? "application-json" : "everbreed-rabbits";
+      row.previouslyImported = matches.some(({ record, metadata }) => {
+        const evidence = record.importProvenance?.source;
+        return metadata.deletedAt == null && record.importProvenance?.jobId && evidence?.system === system &&
+          Object.is(evidence.id, row.sourceRecordId ?? row.proposed._id);
+      });
+    }
     row.candidates = matches.map(match => ({ typedId: match.metadata.typedId, revision: match.metadata.revision,
       label: display(match.record) || match.record.date || "Unnamed cloud record", fields: summary(match.record) }));
     if (exact.length === 1) {
@@ -754,7 +778,7 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
       historicalLitters: rows.filter(row => row.historicalLitter).length
     },
     limitations: [
-      "No writes or merges are available. Create means a preview candidate only.",
+      "Previewing and saving review decisions do not change records. Execution requires a separate explicit approval.",
       "Authenticated lists include live records only. Hidden tombstone collisions cannot be ruled out.",
       "Eligible standalone rabbits can carry nonfinancial historical fields and original dates. Unresolved profile dates stay unset."
     ],

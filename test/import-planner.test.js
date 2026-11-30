@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
-import { buildImportPreview, historicalDate, parseCsv, parseImportFile, readImportDestination } from "../import-planner.js";
-import { APPROVAL, importSha, makeExecutionDraft } from "../controlled-import-plan.js";
+import { buildImportPreview, historicalDate, parseCsv, parseImportFile, readImportDestination, readSavedImportReview } from "../import-planner.js";
+import { APPROVAL, IMPORT_READINESS, importSha, makeExecutionDraft, summarizeImportReadiness } from "../controlled-import-plan.js";
 import { validateApprovedPlan } from "../functions/api/_shared/controlled-import-contract.js";
 
 const context = { window: {}, structuredClone };
@@ -243,6 +243,14 @@ test("Import page previews locally, compares only on request, and downloads a re
     document: { body: new Element("body"), createElement: tag => new Element(tag), getElementById: () => root },
     fetch: async (url, init) => {
       calls.push([url, init]);
+      if (init.method === "POST") {
+        const approval = JSON.parse(init.body);
+        return { ok: true, status: 201, json: async () => ({
+          rabbitryId: "dev-auth-test", jobId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+          planSha256: approval.planSha256, total: approval.plan.items.length,
+          results: [], nextOrdinal: 0, completed: false
+        }) };
+      }
       return { ok: true, json: async () => ({ rabbitryId: "dev-auth-test", rabbits: [], breedings: [], litters: [], claimedBreedingTypedIds: [] }) };
     },
     URL: { createObjectURL(blob) { reportBlob = blob; return "blob:synthetic"; }, revokeObjectURL() {} },
@@ -258,15 +266,17 @@ test("Import page previews locally, compares only on request, and downloads a re
     input.files = [file(JSON.stringify(backup([rabbit("r", "Synthetic rabbit")])), "synthetic.json")];
     await input.onchange();
     assert.equal(calls.length, 0);
-    assert.ok(get("deferred · rabbit · Synthetic rabbit"));
+    assert.ok(get("Manual review required · rabbit · Synthetic rabbit"));
     await get("Compare with cloud records").onclick();
     assert.equal(calls.length, 3);
     assert.ok(calls.every(([url, init]) => init.method === "GET" && !url.includes("Synthetic")));
-    assert.ok(get("create · rabbit · Synthetic rabbit"));
+    assert.ok(get("Ready with historical warnings · rabbit · Synthetic rabbit"));
     get("Download preview report").onclick();
     const report = JSON.parse(await reportBlob.text());
     assert.equal(report.mode, "read-only preview");
     assert.equal(report.counts.rabbit, 1);
+    assert.equal(report.readiness.counts.eligible, 1);
+    assert.equal(report.records[0].classification, "create");
     assert.equal(report.destination.rabbitryId, "dev-auth-test");
     assert.ok(root.all().filter(element => element.tag === "button")
       .every(element => !/^(Import|Apply|Commit|Replace)/.test(element.textContent)));
@@ -280,8 +290,8 @@ test("Import page previews locally, compares only on request, and downloads a re
     reason.selectedIndex = 1;
     reason.value = "Ambiguous slash date";
     reason.onchange();
-    const detail = get("deferred · rabbit · Ambiguous rabbit").parent;
-    assert.equal(get("deferred · rabbit · Clear rabbit"), undefined);
+    const detail = get("Manual review required · rabbit · Ambiguous rabbit").parent;
+    assert.equal(get("Manual review required · rabbit · Clear rabbit"), undefined);
     detail.open = true;
     detail.toggle();
     assert.ok(get("Review notes"));
@@ -291,8 +301,8 @@ test("Import page previews locally, compares only on request, and downloads a re
     const dateFormat = get("Format for ambiguous slash dates").children[0];
     dateFormat.value = "dmy";
     await dateFormat.onchange();
-    assert.ok(get("deferred · rabbit · Ambiguous rabbit"));
-    const reviewed = get("deferred · rabbit · Ambiguous rabbit").parent;
+    assert.ok(get("Manual review required · rabbit · Ambiguous rabbit"));
+    const reviewed = get("Manual review required · rabbit · Ambiguous rabbit").parent;
     reviewed.open = true;
     reviewed.toggle();
     const draftDate = reviewed.all().find(element => element.type === "date");
@@ -311,9 +321,78 @@ test("Import page previews locally, compares only on request, and downloads a re
     await get("Review selected plan").onclick();
     assert.ok(get("Confirm this create-only plan"));
     assert.equal(get("Save explicit approval").disabled, true);
+    assert.ok(get("Check the confirmation box to enable Save explicit approval."));
     await get("Save explicit approval").onclick();
     assert.equal(calls.length, 6);
     assert.ok(calls.every(([, init]) => init.method === "GET"));
+    const consent = get("I approve these selected records for create-only execution in this development rabbitry.").children[0];
+    const staleApproval = get("Save explicit approval");
+    consent.checked = true;
+    consent.onchange();
+    assert.equal(staleApproval.disabled, false);
+    const sourceFile = input.files[0];
+    get("Save review decisions").onclick();
+    const saved = await reportBlob.text();
+    assert.deepEqual(Object.keys(JSON.parse(saved)).sort(), [
+      "dateFormat", "dates", "duplicates", "kind", "sourceFormat", "sourceSha256", "version"
+    ]);
+    await input.onchange();
+    assert.equal(input.files[0], sourceFile);
+    const reviewInput = get("Reopen review decisions").children[0];
+    reviewInput.files = [file(saved, "preview-review.json")];
+    await reviewInput.onchange();
+    assert.equal(calls.length, 6);
+    assert.equal(get("Review executable records").disabled, true);
+    await staleApproval.onclick();
+    assert.equal(calls.length, 6);
+    assert.equal(get("Format for ambiguous slash dates").children[0].value, "dmy");
+    get("Download preview report").onclick();
+    const restored = JSON.parse(await reportBlob.text());
+    assert.deepEqual(restored.resolutions.dates, resolved.resolutions.dates);
+
+    input.files = [file(JSON.stringify(backup([
+      ...Array.from({ length: 51 }, (_, index) => rabbit(`r-${index}`, `Synthetic ${index}`, "Doe", { DoB: "2020-02-01" })),
+      rabbit("dup-1", "Same identity"), rabbit("dup-2", "Same identity"),
+      rabbit("chronology", "Impossible timeline", "Doe", { DoB: "2020-02-01", Acquired: "2019-02-01" })
+    ])), "fresh.json")];
+    await input.onchange();
+    assert.equal(get("Format for ambiguous slash dates").children[0].value, "unambiguous");
+    await get("Compare with cloud records").onclick();
+    assert.ok(get("Manual review queue"));
+    assert.ok(get("Duplicate groups (1)"));
+    const timeline = get("Chronology warnings (1)").parent;
+    timeline.open = true;
+    timeline.toggle();
+    assert.ok(timeline.all().some(e => e.textContent === "Manual review required · rabbit · Impossible timeline"));
+    await get("Review executable records").onclick();
+    get("Select eligible standalone rabbits").onclick();
+    assert.ok(get("Added 50 eligible rabbits to this selection. Review the plan before saving approval."));
+    await get("Review selected plan").onclick();
+    const checkbox = get("I approve these selected records for create-only execution in this development rabbitry.").children[0];
+    const approve = get("Save explicit approval");
+    checkbox.checked = true;
+    checkbox.onchange();
+    assert.equal(approve.disabled, false);
+    checkbox.checked = false;
+    checkbox.onchange();
+    assert.equal(approve.disabled, true);
+    await approve.onclick();
+    assert.equal(calls.length, 9);
+    checkbox.checked = true;
+    checkbox.onchange();
+    await approve.onclick();
+    assert.equal(calls.length, 10);
+    const [url, request] = calls.at(-1);
+    assert.equal(url, "/api/test-controlled-import");
+    assert.equal(request.method, "POST");
+    assert.equal(request.credentials, "same-origin");
+    const body = JSON.parse(request.body);
+    assert.equal(body.action, "approve");
+    assert.equal(body.approval, APPROVAL);
+    assert.equal(body.plan.items.length, 50);
+    assert.equal(body.planSha256, await importSha(body.plan));
+    assert.ok(get("Run next approved batch"));
+    assert.equal(calls.filter(([, request]) => request.method === "POST").length, 1);
   } finally {
     for (const [key, descriptor] of Object.entries(original)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
@@ -334,6 +413,59 @@ test("strict calendar handling distinguishes ISO, leap dates, unique slash dates
   for (const invalid of ["2019-02-29", "31/04/2020", "2/29/2019", "2019-4-3", "04/03/19", " 04/03/2019", "2020-01-01T00:00:00Z"]) {
     assert.equal(parse(invalid, "mdy").kind, "invalid");
   }
+});
+
+test("readiness uses the actual execution draft with historical warnings, unsupported types and confirmed prior imports", async () => {
+  const record = rabbit("same", "Verified Equal", "Doe", { DoB: "2020-01-01" });
+  const source = await json(backup([
+    rabbit("ready", "Can create", "Doe", { DoB: "2018-02-02" }),
+    rabbit("historic", "Historical", "Buck", { DoB: "04/03/2019", Status: "Sold", Genotype: "AA" }),
+    record,
+    rabbit("prior", "Controlled import already listed"),
+    rabbit("duplicate", "Possible match"),
+    rabbit("kit", "Unlinked kit in source", "Unknown", { litterId: "missing" }),
+    rabbit("pedigree", "Linked profile", "Doe", { FatherID: "missing" })
+  ], { litters: [{ _id: "litter", Name: "Old litter", Born: "04/03/2019" }] }));
+  const prior = rabbit("generated-id", "Controlled import already listed", "Doe", {
+    importProvenance: { jobId: "synthetic", source: { system: "application-json", id: "prior" } }
+  });
+  const cloud = { ...empty, rabbit: [cloudRabbit(record), cloudRabbit(prior), cloudRabbit(rabbit("other", "Possible match"))] };
+  const report = await buildImportPreview(source, { checks, cloud, destination });
+  const draft = makeExecutionDraft(report);
+  const result = summarizeImportReadiness(report, draft);
+  assert.deepEqual(draft.items.map(item => item.source.id), ["ready", "historic", "litter"]);
+  assert.deepEqual(result.counts, { eligible: 3, archived: 1, active: 1, unresolvedDates: 2 });
+  assert.deepEqual(Object.fromEntries(result.records.map(row => [row.label, row.readiness])), {
+    "Can create": IMPORT_READINESS.ready, Historical: IMPORT_READINESS.historical, "Verified Equal": IMPORT_READINESS.imported,
+    "Controlled import already listed": IMPORT_READINESS.imported, "Possible match": IMPORT_READINESS.manual,
+    "Unlinked kit in source": IMPORT_READINESS.unsupported, "Linked profile": IMPORT_READINESS.unsupported,
+    "Old litter": IMPORT_READINESS.historical
+  });
+  assert.equal(byLabel(result, "Old litter").classification, "blocked");
+  assert.deepEqual(report.records.map(row => row.readiness), Array(8).fill(undefined));
+  const unchecked = await buildImportPreview(source, { checks, destination });
+  assert.equal(summarizeImportReadiness(unchecked).counts.eligible, 0);
+  assert.equal(summarizeImportReadiness({ ...report, issues: [{ level: "blocked" }] }).counts.eligible, 0);
+});
+
+test("saved review files restore only fingerprint-bound dates and duplicate decisions", async () => {
+  const source = await json(backup([rabbit("r", "Test historical", "Doe", { DoB: "04/03/2019" })]));
+  const row = (await buildImportPreview(source, { checks, cloud: empty, destination })).records[0];
+  const review = { version: 1, kind: "rabbitry-import-review", sourceSha256: source.sha256, sourceFormat: "json",
+    dateFormat: "mdy", dates: [{ record: row.reviewId, field: "DoB", value: "2019-03-04" }],
+    duplicates: [{ record: row.reviewId, action: "existing", target: 's:"not-current"' }] };
+  const reopen = value => readSavedImportReview(file(JSON.stringify(value), "saved.json"), source, checks.isValidDate);
+  const restored = await reopen(review);
+  assert.equal(restored.dateFormat, "mdy");
+  assert.deepEqual([...restored.dates.values()], review.dates);
+  assert.deepEqual([...restored.duplicates.values()], review.duplicates);
+  const compared = await buildImportPreview(source, { checks, cloud: empty, destination, dateFormat: restored.dateFormat,
+    resolutions: { sourceSha256: source.sha256, dates: [...restored.dates.values()], duplicates: [...restored.duplicates.values()] } });
+  assert.equal(compared.records[0].proposed.DoB, "2019-03-04");
+  assert.deepEqual(compared.unappliedResolutions.duplicates, review.duplicates);
+  for (const bad of [{ ...review, sourceSha256: "0".repeat(64) }, { ...review, sourceFormat: "rabbit-csv" },
+    { ...review, approval: APPROVAL }, { ...review, dates: [{ ...review.dates[0], value: "2019-02-29" }] },
+    { ...review, duplicates: [{ ...review.duplicates[0], target: null }] }]) await assert.rejects(reopen(bad));
 });
 
 test("mixed historical dates retain originals and sold rabbits are proposed as archived", async () => {
