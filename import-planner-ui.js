@@ -47,7 +47,7 @@ function readableValue(value) {
   return String(value);
 }
 
-function recordDetails(row) {
+function recordDetails(row, actions) {
   const details = create("details");
   details.append(create("summary", `${row.classification} · ${row.type} · ${row.label}`));
   details.addEventListener("toggle", () => {
@@ -76,12 +76,81 @@ function recordDetails(row) {
       }
       details.append(create("h4", "Unmapped source fields retained for review"), unmapped);
     }
+    if (row.historicalLitter) {
+      details.append(create("h4", "Historical litter"),
+        create("p", "Preserve this litter and its recorded parent snapshots without creating a breeding. Cloud creation requires future historical-litter support."));
+    }
+    if (row.dateFields?.length) {
+      const dates = create("details");
+      dates.append(create("summary", "Review or override individual dates"));
+      for (const field of row.dateFields) {
+        const controls = create("div", undefined, "tw-import-date-row");
+        const label = create("label", `${field.field} · original ${readableValue(field.original)} · proposed ${readableValue(field.proposed)}`);
+        const input = create("input");
+        input.type = "date";
+        input.value = field.proposed || "";
+        label.append(input);
+        controls.append(label, button("Use this date in preview", () => actions.date(row.reviewId, field.field, input.value)));
+        if (field.overridden) controls.append(button("Clear date override", () => actions.date(row.reviewId, field.field, null)));
+        dates.append(controls);
+      }
+      details.append(dates);
+    }
     details.append(disclosure("Technical details", row));
   });
   return details;
 }
 
-function showReport(container, report) {
+function duplicateReview(report, actions) {
+  const review = create("section", undefined, "card");
+  review.append(create("h3", "Duplicate identity review"),
+    create("p", "Choices record your intent in this preview. Selecting an existing record does not merge fields or redirect relationships."));
+  const hard = new Set(report.duplicateGroups.filter(group => group.hard).flatMap(group => group.sources.map(row => row.reviewId)));
+  const choices = new Map(report.resolutions.duplicates.map(choice => [choice.record, choice]));
+  for (const group of report.duplicateGroups) {
+    const box = create("details");
+    box.append(create("summary", `${group.reason} · ${group.sources.map(row => row.label).join(", ")}`));
+    box.addEventListener("toggle", () => {
+      if (!box.open || box.children.length > 1) return;
+      const columns = create("div", undefined, "tw-import-compare");
+      for (const item of [...group.sources, ...group.candidates]) {
+        const card = create("div", undefined, "card");
+        const identity = item.reviewId ? `Source row ${item.sourceRow}` : `Cloud revision ${item.revision}`;
+        card.append(create("h4", item.label), create("p", identity));
+        const fields = create("dl", undefined, "tw-import-fields");
+        for (const [key, value] of Object.entries(item.fields)) fields.append(create("dt", key), create("dd", readableValue(value)));
+        card.append(fields);
+        if (item.reviewId) {
+          const options = create("select");
+          const current = choices.get(item.reviewId);
+          for (const [value, label] of [["", "Unreviewed"], ["defer", "Defer this record"],
+            ...(!hard.has(item.reviewId) ? [["distinct", "Treat as a distinct record"]] : []),
+            ...group.candidates.map((candidate, index) => [`existing:${index}`, `Choose existing: ${candidate.label} (${candidate.typedId})`])]) {
+            const option = create("option", label);
+            option.value = value;
+            options.append(option);
+          }
+          const existingIndex = group.candidates.findIndex(candidate => candidate.typedId === current?.target);
+          options.value = current?.action === "existing" ? (existingIndex < 0 ? "" : `existing:${existingIndex}`) : current?.action || "";
+          const label = create("label", "Duplicate decision");
+          label.append(options);
+          card.append(label, button("Save preview decision", () => {
+            const value = options.value;
+            const candidate = value.startsWith("existing:") ? group.candidates[Number(value.slice(9))] : null;
+            return actions.duplicate(item.reviewId, candidate ? "existing" : value, candidate?.typedId);
+          }));
+          if (current) card.append(create("p", `Current decision: ${current.action}${current.target ? ` · ${current.target}` : ""}`));
+        }
+        columns.append(card);
+      }
+      box.append(columns);
+    });
+    review.append(box);
+  }
+  return review;
+}
+
+function showReport(container, report, actions) {
   const counts = create("dl", undefined, "tw-import-counts");
   for (const [label, count] of Object.entries({ ...report.counts, ...report.classifications })) {
     const cell = create("div");
@@ -95,9 +164,13 @@ function showReport(container, report) {
     create("p", report.compared ? `Compared with development rabbitry ${report.destination.rabbitryId}.`
       : "Destination has not been compared. Potential creates are deferred."),
     counts, button("Download preview report", () => download(report)));
+  const progress = report.progress;
+  summary.append(create("h4", "Resolution progress"), create("p",
+    `${progress.dateOverrides} date overrides · ${progress.pendingDateFields} unresolved date fields · ` +
+    `${progress.reviewedDuplicates} of ${progress.duplicateRecords} duplicate records reviewed · ${progress.historicalLitters} historical litters deferred`));
   const notices = [...report.limitations, ...report.issues.map(({ message }) => message)];
-  if (report.dates.affectedRecords.ambiguous && report.dates.format === "unambiguous") {
-    notices.push(`${report.dates.affectedRecords.ambiguous} records contain ambiguous dates. Choose a slash-date format to review their proposed values.`);
+  if (progress.pendingDateFields) {
+    notices.push("Review unresolved dates in record details. You can choose a bulk slash convention or override individual fields.");
   }
   const warnings = create("ul");
   for (const notice of notices) warnings.append(create("li", notice));
@@ -142,7 +215,7 @@ function showReport(container, report) {
     function appendPage() {
       more.remove();
       for (const row of matching.slice(offset, offset + 50)) {
-        records.append(recordDetails(row));
+        records.append(recordDetails(row, actions));
       }
       offset += 50;
       if (offset < matching.length) records.append(more);
@@ -152,7 +225,7 @@ function showReport(container, report) {
   }
   filter.onchange = reason.onchange = displayPage;
   displayPage();
-  container.replaceChildren(summary, list);
+  container.replaceChildren(summary, ...(report.duplicateGroups.length ? [duplicateReview(report, actions)] : []), list);
 }
 
 function mount(view) {
@@ -184,7 +257,45 @@ function mount(view) {
   const status = create("p");
   status.setAttribute("role", "status");
   const report = create("div");
-  let source, localReport, generation = 0;
+  let source, cloudSnapshot, generation = 0;
+  const dateChoices = new Map(), duplicateChoices = new Map();
+  const options = () => ({
+    checks, destination, cloud: cloudSnapshot, dateFormat: dateFormat.value,
+    resolutions: { sourceSha256: source.sha256, dates: [...dateChoices.values()], duplicates: [...duplicateChoices.values()] }
+  });
+  const actions = {
+    date(record, field, value) {
+      const key = JSON.stringify([record, field]);
+      if (value === null) dateChoices.delete(key);
+      else if (!checks.isValidDate(value)) {
+        status.textContent = "Enter a valid calendar date before saving an override.";
+        return;
+      } else dateChoices.set(key, { record, field, value });
+      return rebuild();
+    },
+    duplicate(record, action, target) {
+      if (action) duplicateChoices.set(record, { record, action, target });
+      else duplicateChoices.delete(record);
+      return rebuild();
+    }
+  };
+  async function rebuild() {
+    if (!source) return;
+    const version = ++generation;
+    abort?.abort();
+    compare.disabled = true;
+    status.textContent = "Updating preview…";
+    try {
+      const result = await buildImportPreview(source, options());
+      if (version !== generation || !panel.isConnected) return;
+      showReport(report, result, actions);
+      status.textContent = "Preview updated. No records were changed.";
+    } catch (error) {
+      if (version === generation && panel.isConnected) status.textContent = error.message;
+    } finally {
+      if (version === generation && panel.isConnected) compare.disabled = !destination;
+    }
+  }
   const compare = button("Compare with cloud records", async () => {
     if (!source || !destination) return;
     const version = ++generation;
@@ -197,13 +308,18 @@ function mount(view) {
     try {
       const cloud = await readImportDestination({ rabbit, breeding, litter, rabbitryId: destination.rabbitryId,
         fetchImpl: (...args) => fetch(...args), signal: controller.signal });
-      const result = await buildImportPreview(current, { checks, cloud, destination, dateFormat: dateFormat.value });
       if (version !== generation || !panel.isConnected) return;
-      showReport(report, result);
+      const result = await buildImportPreview(current, { ...options(), cloud });
+      if (version !== generation || !panel.isConnected) return;
+      cloudSnapshot = cloud;
+      showReport(report, result, actions);
       status.textContent = "Cloud comparison complete.";
     } catch {
       if (version !== generation || !panel.isConnected) return;
-      showReport(report, localReport);
+      cloudSnapshot = undefined;
+      const result = await buildImportPreview(current, options());
+      if (version !== generation || !panel.isConnected) return;
+      showReport(report, result, actions);
       status.textContent = "Cloud comparison could not be completed. Check your connection and Cloudflare Access session.";
     } finally {
       if (version === generation && panel.isConnected) compare.disabled = false;
@@ -216,7 +332,9 @@ function mount(view) {
     const version = ++generation;
     abort?.abort();
     source = null;
-    localReport = null;
+    cloudSnapshot = undefined;
+    dateChoices.clear();
+    duplicateChoices.clear();
     compare.disabled = true;
     report.replaceChildren();
     const selected = file.files[0];
@@ -227,16 +345,16 @@ function mount(view) {
       const result = await buildImportPreview(parsed, { checks, destination, dateFormat: dateFormat.value });
       if (version !== generation || !panel.isConnected) return;
       source = parsed;
-      localReport = result;
       compare.disabled = !destination;
-      showReport(report, result);
+      showReport(report, result, actions);
       status.textContent = "Local preview ready.";
     } catch (error) {
       if (version === generation && panel.isConnected) status.textContent = error instanceof SyntaxError
         ? "The file is not valid JSON." : error.message;
     }
   }
-  file.onchange = format.onchange = dateFormat.onchange = preview;
+  file.onchange = format.onchange = preview;
+  dateFormat.onchange = rebuild;
   picker.append(create("p", "Preview migration candidates without changing the source file, local records, or cloud records."),
     create("p", destination ? `Destination: ${destination.environment} · ${destination.rabbitryId}`
       : "Cloud comparison is available only on development Preview."),

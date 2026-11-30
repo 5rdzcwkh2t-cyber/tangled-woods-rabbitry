@@ -260,6 +260,17 @@ test("Import page previews locally, compares only on request, and downloads a re
     dateFormat.value = "dmy";
     await dateFormat.onchange();
     assert.ok(get("deferred · rabbit · Ambiguous rabbit"));
+    const reviewed = get("deferred · rabbit · Ambiguous rabbit").parent;
+    reviewed.open = true;
+    reviewed.toggle();
+    const draftDate = reviewed.all().find(element => element.type === "date");
+    draftDate.value = "2019-04-03";
+    await get("Use this date in preview").onclick();
+    get("Download preview report").onclick();
+    const resolved = JSON.parse(await reportBlob.text());
+    assert.equal(resolved.resolutions.sourceSha256, resolved.source.sha256);
+    assert.equal(resolved.resolutions.dates[0].value, "2019-04-03");
+    assert.equal(resolved.records[0].dateFields[0].original, "04/03/2019");
     assert.equal(calls.length, 3);
   } finally {
     for (const [key, descriptor] of Object.entries(original)) {
@@ -327,4 +338,79 @@ test("nested history normalizes before validation and reason totals count affect
   assert.ok(dated.mappings.some(item => item.to === "weightHistory[0].date" && item.original === "29/02/2020"));
   assert.deepEqual(report.validationReasons.find(item => item.reason === "Invalid calendar date"),
     { reason: "Invalid calendar date", count: 2 });
+});
+
+test("historical sidecars preserve nested nonfinancial values and never synthesize a breeding", async () => {
+  const input = backup([rabbit("dam", "Dam", "Doe", {
+    historical: { tags: [null, false, "", 0, { original: "  spaced  ", salePrice: "excluded" }] }
+  })], { archiveNotes: { notes: "  original  ", expenses: ["excluded"] }, litters: [{
+    _id: "old", Name: "Historical litter", Born: "19/10/2020", Bred: "2020-09-20", Mother: "Recorded dam",
+    Father: "Recorded sire", DamID: "dam", "Total Kits": 0
+  }] });
+  const report = await plan(input);
+  assert.deepEqual(byLabel(report, "Dam").historical.fields, [
+    { field: "historical", value: { tags: [null, false, "", 0, { original: "  spaced  " }] } }
+  ]);
+  assert.deepEqual(report.historical.sections, [{ field: "archiveNotes", value: { notes: "  original  " } }]);
+  const litter = byLabel(report, "Historical litter");
+  assert.equal(litter.classification, "deferred");
+  assert.equal(litter.historicalLitter.breeding, null);
+  assert.equal(litter.historicalLitter.born, "2020-10-19");
+  assert.equal(litter.historicalLitter.recordedTotal, 0);
+  assert.deepEqual(litter.historicalLitter.parentSnapshots, { dam: "Recorded dam", sire: "Recorded sire" });
+  assert.equal(litter.historicalLitter.verifiedParents.dam, 's:"dam"');
+  assert.equal(litter.proposed.breedingTypedId, undefined);
+  assert.equal(report.counts.breeding, 0);
+  assert.equal(report.progress.historicalLitters, 1);
+  assert.doesNotMatch(JSON.stringify(report), /"excluded"\s*:\s*"excluded"|salePrice":"excluded"/);
+});
+
+test("field overrides win over the bulk convention and chronology flags dates without changing them", async () => {
+  const source = await json(backup([rabbit("r", "Chronology", "Doe", {
+    DoB: "04/03/2019", Acquired: "03/04/2019", weightHistory: [{ date: "1/1/2019", ounces: 12 }]
+  })]));
+  const initial = await buildImportPreview(source, { checks, cloud: empty, dateFormat: "mdy" });
+  const row = initial.records[0];
+  assert.equal(row.proposed.DoB, "2019-04-03");
+  assert.ok(row.issues.some(item => item.reason === "Questionable chronology"));
+  assert.deepEqual(initial.validationReasons.find(item => item.reason === "Questionable chronology"),
+    { reason: "Questionable chronology", count: 1 });
+  const resolutions = { sourceSha256: source.sha256,
+    dates: [{ record: row.reviewId, field: "DoB", value: "2019-03-04" }] };
+  const report = await buildImportPreview(source, { checks, cloud: empty, dateFormat: "mdy", resolutions });
+  assert.equal(report.records[0].proposed.DoB, "2019-03-04");
+  assert.equal(report.records[0].proposed.Acquired, "2019-03-04");
+  assert.equal(report.records[0].proposed.weightHistory[0].date, "2019-01-01");
+  assert.equal(report.progress.dateOverrides, 1);
+  assert.deepEqual(report.resolutions.dates, resolutions.dates);
+  await assert.rejects(buildImportPreview(source, { checks, resolutions: { ...resolutions, sourceSha256: "wrong" } }), /different source/);
+  await assert.rejects(buildImportPreview(source, { checks, resolutions: {
+    ...resolutions, dates: [{ ...resolutions.dates[0], value: "2019-02-29" }]
+  } }), /valid ISO calendar date/);
+});
+
+test("duplicate groups expose comparable identities and explicit choices never merge or bypass exact collisions", async () => {
+  const source = await json(backup([rabbit("first", "Clover", "Doe", { Tattoo: "C1" }),
+    rabbit("second", "Clover", "Doe", { Tattoo: "C1" }), rabbit("hard", "Source exact")]));
+  const cloud = { ...empty, rabbit: [cloudRabbit(rabbit("a", "Clover", "Doe", { Tattoo: "C1" })),
+    cloudRabbit(rabbit("b", "Clover")), cloudRabbit(rabbit("hard", "Different exact"))] };
+  const initial = await buildImportPreview(source, { checks, cloud });
+  assert.ok(initial.duplicateGroups.some(group => group.sources.length === 2));
+  const destinationGroup = initial.duplicateGroups.find(group => group.candidates.length === 2);
+  assert.equal(destinationGroup.candidates[0].fields.Tattoo, "C1");
+  const [first, second, hard] = initial.records;
+  const resolutions = { sourceSha256: source.sha256, duplicates: [
+    { record: first.reviewId, action: "distinct" },
+    { record: second.reviewId, action: "existing", target: 's:"a"' },
+    { record: hard.reviewId, action: "distinct" }
+  ] };
+  const reviewed = await buildImportPreview(source, { checks, cloud, resolutions });
+  assert.equal(reviewed.records[0].classification, "create");
+  assert.notEqual(reviewed.records[1].classification, "create");
+  assert.equal(reviewed.records[1].proposed._id, "second");
+  assert.equal(reviewed.records[1].duplicateResolution.target, 's:"a"');
+  assert.equal(reviewed.records[2].classification, "conflict");
+  assert.equal(reviewed.progress.reviewedDuplicates, 2);
+  assert.deepEqual(reviewed.unappliedResolutions.duplicates, [{ record: hard.reviewId, action: "distinct" }]);
+  assert.equal(reviewed.resolutions.sourceSha256, source.sha256);
 });

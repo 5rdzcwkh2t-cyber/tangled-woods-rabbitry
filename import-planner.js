@@ -239,13 +239,25 @@ export function historicalDate(value, format, isValidDate) {
   return { value: format === "mdy" ? mdy : format === "dmy" ? dmy : undefined, kind: "ambiguous", mdy, dmy };
 }
 
-function normalizeHistory(row, format, checks, evidence) {
+function normalizeHistory(row, format, checks, evidence, overrides, applied) {
   const record = row.proposed;
   const seen = new Set();
+  row.dateFields = [];
   function date(value, field, required = false) {
-    if (!present(value) && !required) return value;
+    const override = overrides.get(JSON.stringify([row.reviewId, field]));
+    if (!present(value) && !required && !override) return value;
     const result = historicalDate(value, format, checks.isValidDate);
     seen.add(result.kind);
+    const proposed = override?.value ?? result.value;
+    row.dateFields.push({ field, original: value ?? null, proposed: proposed ?? null, kind: result.kind,
+      ...(result.kind === "ambiguous" ? { monthFirst: result.mdy, dayFirst: result.dmy } : {}),
+      overridden: !!override });
+    if (override) {
+      applied.push(override);
+      row.mappings.push({ from: field, to: field, original: value ?? null, value: override.value,
+        disposition: "explicit field override" });
+      return override.value;
+    }
     if (result.kind === "invalid") issue(row, "blocked", `Invalid ${field} date.`, "Invalid calendar date");
     else if (!result.value) issue(row, "blocked",
       `${field} (${value}) is ambiguous: month/day/year gives ${result.mdy}, day/month/year gives ${result.dmy}.`, "Ambiguous slash date");
@@ -297,6 +309,46 @@ function normalizeHistory(row, format, checks, evidence) {
   for (const kind of seen) evidence[kind]++;
 }
 
+function reviewChronology(row, isValidDate) {
+  const record = row.proposed;
+  function order(earlier, earlierLabel, later, laterLabel) {
+    if (isValidDate(earlier) && isValidDate(later) && earlier > later) {
+      issue(row, "warning", `${laterLabel} (${later}) is earlier than ${earlierLabel} (${earlier}). Review the source dates.`,
+        "Questionable chronology");
+    }
+  }
+  if (row.collection === "rabbit") {
+    for (const [label, date] of [["Acquired", record.Acquired], ["Status date", record["Status Date"]],
+      ["Weaned date", record.WeanedDate], ...Object.entries(record.kitMilestones || {}).filter(([key]) =>
+        ["weaned", "separated", "readyForSale"].includes(key))]) order(record.DoB, "Birth date", date, label);
+    order(record.Acquired, "Acquired", record["Status Date"], "Status date");
+    if (Array.isArray(record.weightHistory)) for (const [i, weight] of record.weightHistory.entries()) {
+      order(record.DoB, "Birth date", weight?.date, `Weight entry ${i + 1}`);
+    }
+  } else if (row.collection === "breeding") {
+    order(record.date, "Breeding date", record.expectedKindlingDate, "Expected kindling date");
+    order(record.date, "Breeding date", record.kindledDate, "Recorded kindling date");
+  } else order(record.Bred, "Breeding date", record.Born, "Litter birth date");
+}
+
+function reviewChoices(source, resolutions, isValidDate) {
+  if (resolutions && resolutions.sourceSha256 !== source.sha256) throw new Error("Review choices belong to a different source file.");
+  const dates = new Map(), duplicates = new Map();
+  for (const choice of resolutions?.dates || []) {
+    if (typeof choice?.record !== "string" || typeof choice.field !== "string" || !isValidDate(choice.value)) {
+      throw new Error("A date override must name a source field and use a valid ISO calendar date.");
+    }
+    dates.set(JSON.stringify([choice.record, choice.field]), { record: choice.record, field: choice.field, value: choice.value });
+  }
+  for (const choice of resolutions?.duplicates || []) {
+    if (typeof choice?.record !== "string" || !["distinct", "defer", "existing"].includes(choice.action) ||
+        (choice.action === "existing" && typeof choice.target !== "string")) throw new Error("Invalid duplicate review choice.");
+    duplicates.set(choice.record, { record: choice.record, action: choice.action,
+      ...(choice.action === "existing" ? { target: choice.target } : {}) });
+  }
+  return { dates, duplicates };
+}
+
 function groupReasons(rows) {
   const groups = new Map();
   for (const row of rows) {
@@ -325,7 +377,7 @@ function naturalKey(type, record) {
   return tattoo ? `tattoo:${tattoo}` : orderedText(display(record)) ? `name:${orderedText(display(record))}` : null;
 }
 
-export async function buildImportPreview(source, { cloud, checks, destination = null, dateFormat = "unambiguous" } = {}) {
+export async function buildImportPreview(source, { cloud, checks, destination = null, dateFormat = "unambiguous", resolutions } = {}) {
   if (!["unambiguous", "mdy", "dmy"].includes(dateFormat)) throw new Error("Choose a supported historical date format.");
   const items = (await Promise.all(Object.entries(source.collections).flatMap(([type, rows]) =>
     rows.map((raw, index) => makeRow(type, raw, index, source)))));
@@ -342,8 +394,15 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
   }
   if (backup.photoBackupVersion > 1) issues.push({ level: "deferred", message: "This photo backup version is unverified." });
   const rows = items.map(item => item.row);
+  const choices = reviewChoices(source, resolutions, checks.isValidDate);
+  const appliedDates = [], appliedDuplicates = [];
   const dateEvidence = { iso: 0, mdy: 0, dmy: 0, same: 0, ambiguous: 0, invalid: 0 };
-  for (const row of rows) normalizeHistory(row, dateFormat, checks, dateEvidence);
+  for (const row of rows) {
+    row.reviewId = JSON.stringify([row.sourceId, row.sourceRow]);
+    row.historical = { version: 1, fields: Object.entries(row.unmapped).map(([field, value]) => ({ field, value })) };
+    normalizeHistory(row, dateFormat, checks, dateEvidence, choices.dates, appliedDates);
+    reviewChronology(row, checks.isValidDate);
+  }
   const mixedDates = dateEvidence.mdy > 0 && dateEvidence.dmy > 0;
   if (mixedDates) issues.push({ level: "info", message:
     "Mixed slash-date conventions detected. Unambiguous dates keep their own convention. The selected format applies only to ambiguous dates." });
@@ -516,6 +575,18 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
         if (sire) record.sireTypedId = sire.typedId;
         if (!dam && present(linked.doeTypedId)) record.damTypedId = linked.doeTypedId;
         if (!sire && present(linked.buckTypedId)) record.sireTypedId = linked.buckTypedId;
+      } else {
+        row.historicalLitter = {
+          mode: "unlinked historical litter",
+          breeding: null,
+          born: record.Born ?? null,
+          bred: record.Bred ?? null,
+          recordedTotal: record["Total Kits"] ?? null,
+          parentSnapshots: { dam: record.Dam ?? safe.Mother ?? null, sire: record.Sire ?? safe.Father ?? null },
+          verifiedParents: { dam: dam?.typedId ?? null, sire: sire?.typedId ?? null },
+          sourceBreedingReferences: refs(safe, "breedingId", "breedingTypedId"),
+          requirement: "Future historical-litter API and schema support required. No breeding record is proposed."
+        };
       }
       if (record.damTypedId && record.sireTypedId && record.Dam && record.Sire) {
         try { validateLitterRecord(record); } catch (error) { issue(row, "blocked", error.message, "Invalid litter record fields"); }
@@ -536,8 +607,27 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
     const key = naturalKey(row.collection, row.proposed);
     return key === null ? null : cloudKey(row.collection, key);
   });
+  const duplicateGroups = [];
+  const reviewable = new Set(), hardDuplicates = new Set();
+  const summary = record => Object.fromEntries(["Name", "Prefix", "Tattoo", "Sex", "DoB", "Born", "date", "Status", "status", "Archived"]
+    .filter(key => has(record, key) && (record[key] === null || ["boolean", "number", "string"].includes(typeof record[key])))
+    .map(key => [key, record[key]]));
+  const describeSource = row => ({ reviewId: row.reviewId, label: row.label, sourceRow: row.sourceRow, fields: summary(row.proposed) });
+  function groupSource(group, reason, hard = false) {
+    duplicateGroups.push({ reason, hard, sources: group.map(describeSource), candidates: [] });
+    for (const row of group) {
+      reviewable.add(row.reviewId);
+      if (hard) hardDuplicates.add(row.reviewId);
+    }
+  }
+  for (const group of bySource.values()) if (group.length > 1) {
+    groupSource(group.map(({ row }) => row), "Identical source identity", true);
+  }
   for (const group of sourceMatches.values()) if (group.length > 1) {
-    for (const row of group) issue(row, "conflict", "Multiple source records share a possible identity. Review each individually.");
+    groupSource(group, "Possible duplicate source records");
+    for (const row of group) if (choices.duplicates.get(row.reviewId)?.action !== "distinct") {
+      issue(row, "conflict", "Multiple source records share a possible identity. Review each individually.");
+    }
   }
   for (const row of rows) {
     if (!cloud) {
@@ -553,7 +643,7 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
     }
     const matches = exact.length ? exact : [...candidates];
     row.candidates = matches.map(match => ({ typedId: match.metadata.typedId, revision: match.metadata.revision,
-      label: display(match.record) || match.record.date || "Unnamed cloud record" }));
+      label: display(match.record) || match.record.date || "Unnamed cloud record", fields: summary(match.record) }));
     if (exact.length === 1) {
       const actual = exact[0].record;
       const comparable = Object.fromEntries(Object.keys(row.proposed).filter(field => has(actual, field)).map(field => [
@@ -562,11 +652,44 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
       const pendingRelationship = row.relationships.some(rel => ["Father", "Mother"].includes(rel.role));
       if (!pendingRelationship && canon(comparable) === canon(row.proposed)) row.match = "already present";
       else issue(row, "conflict", "Cloud record with this typed ID differs or requires relationship review.");
-    } else if (matches.length > 1) issue(row, "conflict", "Multiple possible cloud matches.");
-    else if (matches.length === 1) row.match = "suggested match";
+    } else if (choices.duplicates.get(row.reviewId)?.action !== "distinct") {
+      if (matches.length > 1) issue(row, "conflict", "Multiple possible cloud matches.");
+      else if (matches.length === 1) row.match = "suggested match";
+    }
+    if (matches.length && row.match !== "already present") {
+      reviewable.add(row.reviewId);
+      if (exact.length) hardDuplicates.add(row.reviewId);
+      duplicateGroups.push({ reason: exact.length ? "Destination typed ID collision" : "Possible destination matches",
+        hard: !!exact.length, sources: [describeSource(row)], candidates: row.candidates });
+    }
     if (row.type === "litter" && claims.has(row.proposed.breedingTypedId) && row.match !== "already present") {
       issue(row, "conflict", "The destination breeding already has a current or historical litter claim.");
     }
+  }
+
+  for (const row of rows) {
+    if (!reviewable.has(row.reviewId)) continue;
+    const choice = choices.duplicates.get(row.reviewId);
+    if (!choice) continue;
+    if (choice.action === "distinct" && hardDuplicates.has(row.reviewId)) {
+      issue(row, "conflict", "A distinct-record decision cannot override an exact identity collision.");
+      continue;
+    }
+    if (choice.action === "existing") {
+      const selected = row.candidates.filter(item => item.typedId === choice.target);
+      if (selected.length !== 1) {
+        issue(row, "deferred", "Selected destination candidate is no longer uniquely available.");
+        continue;
+      }
+      row.issues = row.issues.filter(item => item.reason !== "Multiple possible cloud matches.");
+      issue(row, "deferred", "Destination identity selected for review. Relationships and fields have not been merged or remapped.");
+    } else if (choice.action === "defer") {
+      row.issues = row.issues.filter(item => !["Multiple possible cloud matches.",
+        "Multiple source records share a possible identity. Review each individually."].includes(item.reason));
+      issue(row, "deferred", "Duplicate review explicitly deferred.");
+    }
+    row.duplicateResolution = choice;
+    appliedDuplicates.push(choice);
   }
 
   await appendPhotos(rows, backup, rabbitsByLegacyKey, cloudIds);
@@ -583,6 +706,20 @@ export async function buildImportPreview(source, { cloud, checks, destination = 
     destination, compared: !!cloud, excluded, unmapped, issues,
     dates: { format: dateFormat, mixed: mixedDates, affectedRecords: dateEvidence },
     validationReasons: groupReasons(rows),
+    historical: { version: 1, sections: Object.entries(unmapped).map(([field, value]) => ({ field, value })) },
+    duplicateGroups,
+    resolutions: { sourceSha256: source.sha256, dates: appliedDates, duplicates: appliedDuplicates },
+    unappliedResolutions: {
+      dates: [...choices.dates.values()].filter(choice => !appliedDates.includes(choice)),
+      duplicates: [...choices.duplicates.values()].filter(choice => !appliedDuplicates.includes(choice))
+    },
+    progress: {
+      dateOverrides: appliedDates.length,
+      pendingDateFields: rows.reduce((total, row) => total + (row.dateFields || []).filter(field => field.proposed === null).length, 0),
+      duplicateRecords: reviewable.size,
+      reviewedDuplicates: appliedDuplicates.length,
+      historicalLitters: rows.filter(row => row.historicalLitter).length
+    },
     limitations: [
       "No writes or merges are available. Create means a preview candidate only.",
       "Authenticated lists include live records only. Hidden tombstone collisions cannot be ruled out.",
