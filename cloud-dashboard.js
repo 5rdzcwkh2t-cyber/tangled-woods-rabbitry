@@ -1,6 +1,14 @@
 (function () {
   "use strict";
 
+  function recordedKitTotal(record) {
+    const raw = record["Total Kits"];
+    // The versioned litter contract preserves both integers and decimal strings.
+    const count = typeof raw === "string" && /^(0|[1-9]\d*)$/.test(raw) ? Number(raw) : raw;
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  }
+
+  const quantity = (count, singular) => `${count} ${singular}${count === 1 ? "" : "s"}`;
   function activeEntries(entries) {
     const latest = new Map();
     for (const entry of entries) {
@@ -50,7 +58,7 @@
       return {
         id: metadata.typedId, label: name(record, "Unnamed litter"),
         born: isValidDate(record.Born) ? record.Born : null,
-        recorded: Number.isSafeInteger(record["Total Kits"]) && record["Total Kits"] >= 0 ? record["Total Kits"] : null,
+        recorded: recordedKitTotal(record),
         individuals: kits.length, milestones
       };
     }).sort((a, b) => (b.born || "").localeCompare(a.born || ""));
@@ -194,7 +202,10 @@
     if (!data) return;
     const totals = node("div", null, "tw-dashboard-grid");
     const rabbits = section("Active rabbit inventory");
-    rabbits.append(node("p", `${data.inventory} rabbits · ${data.sex.doe} does · ${data.sex.buck} bucks · ${data.sex.unknown} unknown sex`),
+    rabbits.append(node("p", [
+      quantity(data.inventory, "rabbit"), quantity(data.sex.doe, "doe"), quantity(data.sex.buck, "buck"),
+      `${data.sex.unknown} unknown sex`
+    ].join(" · ")),
       node("p", "Includes active individual kit records.", "muted"), button("Browse cloud rabbits", () => window.twCloudRabbitSource.openProfile()));
     const breeding = section("Active breedings");
     breeding.append(node("p", `${data.activeBreedings} active · ${data.confirmed} confirmed pregnant`),

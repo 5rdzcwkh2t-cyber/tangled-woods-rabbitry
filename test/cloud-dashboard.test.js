@@ -3,12 +3,12 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 
-const scripts = await Promise.all(["cloud-rabbit-source", "cloud-breeding-source", "cloud-dashboard"].map(name =>
+const scripts = await Promise.all(["cloud-rabbit-source", "cloud-breeding-source", "cloud-dashboard", "versioned-litter-cloud-client"].map(name =>
   readFile(new URL(`../${name}.js`, import.meta.url), "utf8")));
 function load() {
   const context = vm.createContext({ window: {}, AbortController });
   for (const source of scripts) vm.runInContext(source, context);
-  return context.window.twCloudDashboard;
+  return { ...context.window.twCloudDashboard, litterClient: context.window.twVersionedLitterClient };
 }
 const entry = (typedId, record, revision = 0, deletedAt = null) => ({ record, metadata: { typedId, revision, deletedAt } });
 const empty = { rabbits: [], breedings: [], litters: [] };
@@ -44,6 +44,29 @@ test("dashboard counts latest active rabbits and distinguishes recorded litter t
   assert.deepEqual(Array.from(kit.dates, item => [item.label, item.date]), [
     ["Weaned", "2026-11-19"], ["Separated from Doe", "2026-11-20"]
   ]);
+});
+
+test("canonical cloud litter envelopes preserve a string total of six, explicit zero and missing totals", async () => {
+  const { litterClient, summarize } = load();
+  const payload = (id, fields, totalKits) => ({
+    typedId: `s:${JSON.stringify(id)}`,
+    envelope: { schemaVersion: 1, entityType: "litter", id, revision: 1,
+      createdAt: "2026-11-20T00:00:00.000Z", updatedAt: "2026-11-21T00:00:00.000Z",
+      record: { _id: id, Name: id, Born: "2026-11-20", Dam: "Doe", Sire: "Buck",
+        breedingTypedId: 's:"breeding"', damTypedId: 's:"dam"', sireTypedId: 's:"sire"', ...fields } },
+    projections: { totalKits }
+  });
+  const { litters } = await litterClient.listLitters({ fetchImpl: async () => ({
+    ok: true, json: async () => ({ rabbitryId: "dev-auth-test", claimedBreedingTypedIds: [],
+      litters: [payload("TEST Cloud Litter 001", { "Total Kits": "6" }, 6),
+        payload("Zero", { "Total Kits": "0" }, 0), payload("Missing", {}, null)] })
+  }) });
+  assert.equal(litters[0].metadata.revision, 1);
+  assert.equal(litters[0].record["Total Kits"], "6");
+  const rows = summarize({ ...empty, litters, rabbits: [
+    entry("kit", { litterTypedId: 's:"Missing"' })
+  ] }).litters;
+  assert.deepEqual(Array.from(rows, row => [row.recorded, row.individuals]), [[6, 0], [0, 0], [null, 1]]);
 });
 
 test("dashboard categorizes estimated dates and excludes closed, archived and deleted breedings", () => {
@@ -191,7 +214,7 @@ test("Preview dashboard wires entry, manual refresh, foreground, reconnect and c
     document, location: { hostname: "cloud-development.tangled-woods-rabbitry.pages.dev" },
     addEventListener: (name, handler) => { listeners[name] = handler; },
     render: () => { legacyRenders++; root.replaceChildren(Object.assign(new Element("p"), { textContent: "Local only" })); },
-    twVersionedRabbitClient: { listRabbits: async () => { reads++; return []; } },
+    twVersionedRabbitClient: { listRabbits: async () => { reads++; return [entry("buck", { Sex: "Buck" })]; } },
     twVersionedBreedingClient: { listBreedings: async () => [] },
     twVersionedLitterClient: { listLitters: async () => ({ litters: [entry("litter", { Name: "Clover litter" })] }) },
     twCloudLitterSource: { openRecord: id => navigated.push(id) }
@@ -202,6 +225,7 @@ test("Preview dashboard wires entry, manual refresh, foreground, reconnect and c
   assert.equal(reads, 1);
   assert.equal(tabRenders, 1);
   assert.equal(legacyRenders, 0);
+  assert.ok(root.find("1 rabbit · 0 does · 1 buck · 0 unknown sex"));
   root.find("Clover litter").onclick();
   assert.deepEqual(navigated, ["litter"]);
   root.find("Refresh cloud records").onclick();
