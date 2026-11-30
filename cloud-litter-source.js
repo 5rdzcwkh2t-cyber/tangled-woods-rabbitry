@@ -141,6 +141,32 @@
   let initialized = false, viewMode = "list", draft = null;
   const cloudFirst = isDevelopmentPreviewHost(window.location?.hostname);
   const node = (tag, text, className) => { const x = document.createElement(tag); if (text !== undefined) x.textContent = text; if (className) x.className = className; return x; };
+  let historicalPanel, historicalSession, restoreHistoryFocus = false;
+  function clearHistory() {
+    historicalSession?.dispose();
+    historicalPanel = historicalSession = null;
+  }
+  function renderHistory(view, state) {
+    if (historicalPanel) { view.append(historicalPanel); return; }
+    const panel = node("section", undefined, "tw-historical-litters");
+    historicalPanel = panel;
+    const placeholder = node("p", "Loading Historical Litters…");
+    placeholder.setAttribute("role", "status");
+    panel.append(placeholder);
+    view.append(panel);
+    const back = () => { restoreHistoryFocus = true; viewMode = "list"; window.render(); };
+    import("./cloud-historical-litters.js").then(({ mountHistoricalLitters }) => {
+      if (historicalPanel !== panel || !panel.isConnected) return;
+      panel.replaceChildren();
+      historicalSession = mountHistoricalLitters(panel, { rabbitryId: state.rabbitryId, onBack: back });
+    }).catch(() => {
+      if (historicalPanel !== panel || !panel.isConnected) return;
+      placeholder.textContent = "The Historical Litters view could not be loaded. Reopen it to try again.";
+      const button = node("button", "Back to operational litters");
+      button.type = "button"; button.onclick = back;
+      panel.replaceChildren(placeholder, button);
+    });
+  }
   const field = (form, label, name, value = "", type = "text") => { const wrap = node("label", label); const input = node(type === "textarea" ? "textarea" : "input"); input.name = name; if (type !== "textarea") input.type = type; input.value = value ?? ""; wrap.append(input); form.append(wrap); return input; };
   function controls(state) {
     const box = node("div", undefined, "tw-litter-source-controls");
@@ -230,6 +256,16 @@
   function renderCloud(state) {
     const view = document.getElementById("view"); if (!view) return; view.replaceChildren();
     const top = node("div", undefined, "row"); top.append(node("h2", "Litters"), controls(state)); view.append(top);
+    if (viewMode === "historical" && cloudFirst) return renderHistory(view, state);
+    clearHistory();
+    if (viewMode === "list" && cloudFirst) {
+      const history = node("section", undefined, "card tw-historical-litters");
+      const open = node("button", "Browse Historical Litters");
+      open.type = "button"; open.onclick = () => { viewMode = "historical"; window.render(); };
+      history.append(node("h3", "Historical Litters"), node("p", "Read-only records imported as historical snapshots."), open);
+      view.append(history, node("h3", "Operational litters"));
+      if (restoreHistoryFocus) { restoreHistoryFocus = false; open.focus(); }
+    }
     const status = node("p", state.message, state.status === "error" ? "tw-litter-error" : "muted"); status.setAttribute("role", "status"); view.append(status);
     if (state.status !== "ready") return;
     if (viewMode === "create") return renderForm(view, state, false);
@@ -267,12 +303,12 @@
     }
     const result = priorRender.apply(this, args); if (window.page !== "Litters" && typeof page !== "undefined" && page !== "Litters") return result;
     const state = controller.getState();
-    if (state.source === "cloud") renderCloud(state); else { const view = document.getElementById("view"); if (view) { view.prepend(controls(state)); const old = document.getElementById("twCreateTestLitter"); old?.remove(); } }
+    if (state.source === "cloud") renderCloud(state); else { clearHistory(); const view = document.getElementById("view"); if (view) { view.prepend(controls(state)); const old = document.getElementById("twCreateTestLitter"); old?.remove(); } }
     return result;
   };
   let openVersion = 0;
   window.nav = function (target, ...args) {
-    if (target !== "Litters") { openVersion++; initialized = false; viewMode = "list"; draft = null; controller.reset(); }
+    if (target !== "Litters") { openVersion++; clearHistory(); initialized = false; viewMode = "list"; draft = null; controller.reset(); }
     return priorNav.call(this, target, ...args);
   };
   const style = node("style"); style.textContent = ".tw-litter-source-controls,.tw-litter-actions{display:flex;gap:.6rem;flex-wrap:wrap}.tw-litter-list{display:grid;gap:.75rem;margin-top:1rem}.tw-litter-list button{text-align:left;width:100%;min-height:48px}.tw-litter-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}.tw-litter-form h3,.tw-litter-form p,.tw-litter-form .tw-litter-actions,.tw-litter-form label:last-of-type{grid-column:1/-1}.tw-litter-form input,.tw-litter-form select,.tw-litter-form textarea{width:100%;min-height:44px}.tw-litter-error{color:#8b1e1e}@media(max-width:760px){.tw-litter-form{grid-template-columns:1fr}.tw-litter-source-controls{width:100%}.tw-litter-source-controls button{flex:1;min-height:48px}}"; document.head.append(style);

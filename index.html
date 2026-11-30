@@ -49,6 +49,21 @@ header.brand-header{display:flex;align-items:center;gap:14px}.brand-logo{width:7
   .tw-cloud-photo-view-image img {max-height:60dvh;}
  }
 </style>
+<style id="tw-historical-litters-layout">
+ .tw-historical-litters [hidden] {display:none!important;}
+ .tw-historical-litters button,.tw-historical-litters input,.tw-historical-litters select {min-height:44px;}
+ .tw-historical-actions {display:flex;flex-wrap:wrap;align-items:end;gap:.65rem;margin:.65rem 0;}
+ .tw-historical-actions label {flex:1 1 14rem;min-width:0;}
+ .tw-historical-actions input,.tw-historical-actions select {margin:0;}
+ .tw-historical-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem;}
+ .tw-historical-result {text-align:left;overflow-wrap:anywhere;margin:0;}
+ .tw-historical-result span {display:block;margin-top:.3rem;color:#53695b;font-size:.85em;}
+ .tw-historical-fields dt {font-weight:600;}
+ .tw-historical-fields dd {margin:0 0 .6rem;white-space:pre-wrap;overflow-wrap:anywhere;}
+ .tw-historical-extra {overflow-wrap:anywhere;margin:.65rem 0;}
+ .tw-historical-extra p,.tw-historical-extra pre {margin:.2rem 0;white-space:pre-wrap;overflow-wrap:anywhere;}
+ @media(max-width:640px) {.tw-historical-grid {grid-template-columns:minmax(0,1fr);}}
+</style>
 <style id="tw-import-planner-layout">
  .tw-import-planner input,.tw-import-planner select,.tw-import-planner button {min-height:44px;}
  .tw-import-counts {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr));gap:.5rem;}
