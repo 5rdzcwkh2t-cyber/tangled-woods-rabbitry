@@ -1,0 +1,247 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import vm from "node:vm";
+import { buildImportPreview, parseCsv, parseImportFile, readImportDestination } from "../import-planner.js";
+
+const context = { window: {}, structuredClone };
+for (const file of ["cloud-rabbit-source", "versioned-rabbit-cloud-client", "versioned-breeding-cloud-client", "versioned-litter-cloud-client"]) {
+  vm.runInNewContext(await readFile(new URL(`../${file}.js`, import.meta.url), "utf8"), context);
+}
+const checks = context.window.twCloudRabbitSource;
+const file = (text, name) => new File([text], name);
+const backup = (rabbits = [], extra = {}) => ({ rabbits, litters: [], ...extra });
+const json = async value => parseImportFile(file(JSON.stringify(value), "synthetic.json"), "json");
+const destination = { rabbitryId: "dev-auth-test", environment: "Development Preview" };
+const empty = { rabbit: [], breeding: [], litter: [], claimedBreedingTypedIds: [] };
+const plan = async (value, cloud = empty) => buildImportPreview(await json(value), { checks, cloud, destination });
+const rabbit = (_id, Name, Sex = "Doe", rest = {}) => ({ _id, Name, Sex, ...rest });
+const cloudRabbit = record => ({ metadata: { typedId: `s:${JSON.stringify(record._id)}`, revision: 2 }, record });
+const byLabel = (report, label) => report.records.find(row => row.label === label);
+const rabbitHeader = "Name,Father,Mother,Breed,Sex,Notes";
+const litterHeader = "Name,Father,Mother,Total Kits,Born";
+
+test("strict Everbreed CSV supports BOM, quoted delimiters, multiline cells, escaped quotes and stable row identities", async () => {
+  const first = 'Clover,,,Rex,doe,"Hello, ""rabbit""\r\nnext line"';
+  const second = "Ash,,,Rex,Buck,";
+  const raw = `\uFEFF${rabbitHeader}\r\n${first}\r\n${second}\r\n`;
+  const source = await parseImportFile(file(raw, "synthetic.csv"), "rabbit-csv");
+  const reordered = await parseImportFile(file(`${rabbitHeader}\n${second}\n${first}`, "copy.csv"), "rabbit-csv");
+  assert.equal(source.sha256, createHash("sha256").update(raw).digest("hex"));
+  assert.notEqual(source.sha256, reordered.sha256);
+  const firstPlan = await buildImportPreview(source, { checks, cloud: empty, destination });
+  const secondPlan = await buildImportPreview(reordered, { checks, cloud: empty, destination });
+  const row = byLabel(firstPlan, "Clover");
+  assert.equal(row.sourceId, byLabel(secondPlan, "Clover").sourceId);
+  assert.equal(row.proposed.Notes, 'Hello, "rabbit"\r\nnext line');
+  assert.equal(row.proposed.Sex, "Doe");
+  assert.ok(row.mappings.some(item => item.from === "Sex" && item.disposition === "transform"));
+  assert.match(firstPlan.source.variant, /variants unverified/);
+});
+
+test("strict file, header and row checks reject malformed or unverified inputs", async () => {
+  for (const input of [
+    `${rabbitHeader}\nClover,,,Rex,Doe`,
+    `${rabbitHeader}\nClover,,,Rex,Doe,,extra`,
+    `${rabbitHeader}\nClover,,,Rex,Doe,"never closes`,
+    `${rabbitHeader}\nClover,,,Rex,Doe,"closed"extra`,
+    `${rabbitHeader}\nClo"ver,,,Rex,Doe,`,
+    "Name,Father,Mother,Breed,Name\nA,,,B,A",
+    "Name,Father,Mother,Breed,__proto__\nA,,,B,value",
+    "Rabbit,Father,Mother,Breed\nA,,,Rex"
+  ]) assert.throws(() => parseCsv(input, "rabbit"));
+  await assert.rejects(parseImportFile(file("{}", "wrong.csv"), "json"), /nonempty/);
+  await assert.rejects(parseImportFile(new File([Uint8Array.of(0xff)], "invalid.csv"), "rabbit-csv"));
+  await assert.rejects(parseImportFile(file('{"rabbits":[],"litters":[],"litters":[]}', "duplicate.json"), "json"), /duplicate/);
+  await assert.rejects(parseImportFile(file('{"rabbits":[{"Name":"a","Na\\u006de":"b"}],"litters":[]}', "duplicate.json"), "json"), /duplicate/);
+  await assert.rejects(json({ rabbits: [], litters: [{}], photos: [] }), /objects/);
+  await assert.rejects(json({ rabbits: [], litters: [], photoBackupVersion: -1 }), /version/);
+});
+
+test("historical Everbreed litters distinguish zero from blank and defer unlinked litters", async () => {
+  const source = await parseImportFile(file(`${litterHeader}\nZero,Ash,Clover,0,2026-10-01\nBlank,Ash,Clover,,2026-10-02`, "litters.csv"), "litter-csv");
+  const report = await buildImportPreview(source, { checks, cloud: empty, destination });
+  assert.equal(byLabel(report, "Zero").proposed["Total Kits"], 0);
+  assert.equal(Object.hasOwn(byLabel(report, "Blank").proposed, "Total Kits"), false);
+  assert.ok(report.records.every(row => row.classification === "deferred" && row.dependencies.length === 0));
+  assert.ok(report.records.every(row => row.issues.some(item => /No verified breeding/.test(item.message))));
+});
+
+test("cloud comparison distinguishes exact, suggested, ambiguous and conflicting records", async () => {
+  const rabbits = [rabbit("same", "Same"), rabbit("different", "Different"), rabbit("new", "New"),
+    rabbit("one", "Candidate"), rabbit("two", "Ambiguous"), rabbit("dup", "Duplicate"), rabbit("dup", "Duplicate 2")];
+  const report = await plan(backup(rabbits), { ...empty, rabbit: [
+    cloudRabbit(rabbit("same", "Same")), cloudRabbit(rabbit("different", "Other")),
+    cloudRabbit(rabbit("other", "Candidate")), cloudRabbit(rabbit("x", "Ambiguous")), cloudRabbit(rabbit("y", "Ambiguous"))
+  ] });
+  assert.deepEqual(report.records.map(row => row.classification),
+    ["already present", "conflict", "create", "suggested match", "conflict", "conflict", "conflict"]);
+  assert.equal(byLabel(report, "Candidate").candidates[0].typedId, 's:"other"');
+  const local = await buildImportPreview(await json(backup([rabbit("new", "New")])), { checks });
+  assert.equal(local.compared, false);
+  assert.equal(local.records[0].classification, "deferred");
+});
+
+test("the planner preserves typed identity, validates explicit pedigrees and blocks graph cycles", async () => {
+  const report = await plan(backup([
+    rabbit(7, "Number"), rabbit("7", "String"),
+    rabbit("a", "Alpha", "Buck", { FatherID: "b" }),
+    rabbit("b", "Beta", "Buck", { FatherID: "a" }),
+    rabbit("c", "Clover", "Doe", { Father: "Historical ancestor" }),
+    rabbit("d", "Doe child", "Doe", { FatherID: "c" })
+  ], { parentLinks: { "7|Father": { kind: "record", id: "b" },
+    "c|Father": { kind: "text", label: "Verified text" } } }));
+  assert.notEqual(byLabel(report, "Number").sourceId, byLabel(report, "String").sourceId);
+  assert.ok(report.issues.some(item => /ambiguous pedigree/.test(item.message)));
+  assert.ok(byLabel(report, "Alpha").issues.some(item => /cycle/.test(item.message)));
+  assert.equal(byLabel(report, "Beta").classification, "blocked");
+  assert.equal(byLabel(report, "Doe child").classification, "blocked");
+  assert.deepEqual(byLabel(report, "Clover").relationships, [{ role: "Father", text: "Verified text" }]);
+});
+
+test("breeding, litter and kit ordering respects parent dependencies, dates, claims and historical exceptions", async () => {
+  const input = backup([rabbit("dam", "Dam"), rabbit("sire", "Sire", "Buck"),
+    rabbit("kit", "Kit", "Unknown", { litterId: "litter" })], {
+    breedings: [{ _id: "breeding", doeId: "dam", buckId: "sire", date: "2026-09-01", kindledDate: "2026-10-01", status: "Kindled" }],
+    litters: [{ _id: "litter", Name: "Litter", breedingId: "breeding", Born: "2026-10-01", "Total Kits": "6" }]
+  });
+  const report = await plan(input);
+  assert.deepEqual(report.dependencyOrder, ['rabbit:s:"dam"', 'rabbit:s:"sire"', 'breeding:s:"breeding"',
+    'litter:s:"litter"', 'rabbit:s:"kit"']);
+  assert.equal(report.counts.kit, 1);
+  assert.equal(byLabel(report, "Litter").proposed["Total Kits"], 6);
+  const conflict = await plan(input, { ...empty, claimedBreedingTypedIds: ['s:"breeding"'] });
+  assert.equal(byLabel(conflict, "Litter").classification, "conflict");
+  assert.equal(byLabel(conflict, "Kit").classification, "deferred");
+  input.breedings[0].kindledDate = "";
+  input.rabbits[0].Archived = true;
+  const historical = await plan(input);
+  assert.ok(historical.records.find(row => row.type === "breeding").issues.some(item => /Historical kindling/.test(item.message)));
+  assert.ok(historical.records.find(row => row.type === "breeding").issues.some(item => /archived/.test(item.message)));
+});
+
+test("financial values are omitted recursively while unmapped fields and invalid histories stay visible", async () => {
+  const input = backup([rabbit("r", "Clover", "Doe", {
+    weightHistory: [{ date: "2026-11-01", ounces: 20, payment: "secret payment" }, { date: "2026-11-01", ounces: 21 }],
+    kitMilestones: { weaned: "2026-02-31", readyForSale: "2026-11-11" },
+    kitReservation: { notes: "secret reservation" }, extra: { custom: "keep", salePriceCents: "secret price" }
+  })], { expenses: [{ amount: "secret expense" }], unsupported: { custom: "review", deposits: "secret deposit" } });
+  const report = await plan(input);
+  const row = byLabel(report, "Clover");
+  assert.equal(row.classification, "blocked");
+  assert.ok(row.issues.some(item => /duplicated/.test(item.message)));
+  assert.ok(row.issues.some(item => /milestone/.test(item.message)));
+  assert.equal(row.unmapped.extra.custom, "keep");
+  assert.equal(report.unmapped.unsupported.custom, "review");
+  assert.equal(row.proposed.kitMilestones.readyForSale, "2026-11-11");
+  assert.doesNotMatch(JSON.stringify(report), /secret/);
+  assert.equal(input.rabbits[0].kitReservation.notes, "secret reservation");
+});
+
+test("photo preview checks ownership, primary selection, duplicate bytes, formats and combined limits", async () => {
+  const image = "data:image/jpeg;base64,/9j/2Q==";
+  const input = backup([rabbit("r", "Clover"), rabbit("g", "Gallery"), rabbit("x", "Large")], { photoBackupVersion: 1,
+    photos: { r: image, "gallery:r": JSON.stringify([image]), "gallery:g": JSON.stringify([image]),
+      "gallery:x": JSON.stringify(Array(10).fill(image)), orphan: image, x: "data:image/png;base64,/9j/2Q==" } });
+  const report = await plan(input, { ...empty, rabbit: [cloudRabbit(rabbit("r", "Clover", "Doe",
+    { cloudPhotoGalleryV1: { photos: Array(9).fill({}) } }))] });
+  const photos = report.records.filter(row => row.type === "photo");
+  assert.equal(photos.find(row => row.label === "Photograph for Clover").proposed.primary, true);
+  assert.ok(photos.some(row => row.issues.some(item => /Duplicate photo/.test(item.message))));
+  assert.ok(photos.some(row => row.issues.some(item => /explicit primary/.test(item.message))));
+  assert.ok(photos.some(row => row.issues.some(item => /photo limit/.test(item.message))));
+  assert.ok(photos.some(row => row.issues.some(item => /No matching source rabbit/.test(item.message))));
+  assert.ok(photos.some(row => row.issues.some(item => /declared image format/.test(item.message))));
+  assert.doesNotMatch(JSON.stringify(report), /data:image/);
+});
+
+test("destination comparison uses the real clients and only fixed credentialed GETs with no file data", async () => {
+  const { twVersionedRabbitClient: rabbit, twVersionedBreedingClient: breeding, twVersionedLitterClient: litter } = context.window;
+  const requests = [];
+  const result = await readImportDestination({ rabbit, breeding, litter, rabbitryId: "dev-auth-test",
+    fetchImpl: async (url, init) => {
+      requests.push([url, init]);
+      return { ok: true, json: async () => ({ rabbitryId: "dev-auth-test", rabbits: [], breedings: [], litters: [], claimedBreedingTypedIds: [] }) };
+    } });
+  assert.equal(result.rabbit.length, 0);
+  assert.equal(requests.length, 3);
+  for (const [url, init] of requests) {
+    assert.match(url, /^\/api\/test-versioned-(rabbits|breedings|litters)\?rabbitryId=dev-auth-test$/);
+    assert.equal(init.method, "GET");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.body, undefined);
+  }
+  for (const [url, init] of [
+    ["/api/test-versioned-rabbits?rabbitryId=dev-auth-test?file=bad", { method: "GET" }],
+    ["/api/test-versioned-rabbits?rabbitryId=dev-auth-test", { method: "POST", body: "bad" }]
+  ]) await assert.rejects(readImportDestination({ rabbit: { async listRabbits({ fetchImpl }) { await fetchImpl(url, init); } },
+    breeding: { listBreedings: async () => [] }, litter: { listLitters: async () => ({ litters: [] }) },
+    rabbitryId: "dev-auth-test", fetchImpl: () => assert.fail("Unexpected request") }), /Unexpected destination read/);
+});
+
+test("Import page previews locally, compares only on request, and downloads a read-only report", async () => {
+  class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.isConnected = false; this.selectedIndex = 0; }
+    append(...children) {
+      for (const child of children) { child.parent = this; this.children.push(child); }
+      if (this.tag === "select") this.value ??= children[0]?.value;
+    }
+    replaceChildren(...children) {
+      for (const child of this.children) child.isConnected = false;
+      this.children = [];
+      this.append(...children);
+      for (const child of children) child.isConnected = this.isConnected;
+    }
+    setAttribute() {}
+    addEventListener() {}
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
+    click() { this.clicked = true; }
+    all() { return [this, ...this.children.flatMap(child => child.all())]; }
+  }
+  const root = new Element("main");
+  root.isConnected = true;
+  let reportBlob, legacyCalls = 0;
+  const calls = [];
+  const mocks = {
+    window: { ...context.window, render() { legacyCalls++; } },
+    location: { hostname: "cloud-development.tangled-woods-rabbitry.pages.dev" },
+    page: "Import",
+    document: { body: new Element("body"), createElement: tag => new Element(tag), getElementById: () => root },
+    fetch: async (url, init) => {
+      calls.push([url, init]);
+      return { ok: true, json: async () => ({ rabbitryId: "dev-auth-test", rabbits: [], breedings: [], litters: [], claimedBreedingTypedIds: [] }) };
+    },
+    URL: { createObjectURL(blob) { reportBlob = blob; return "blob:synthetic"; }, revokeObjectURL() {} },
+    setTimeout: callback => callback()
+  };
+  const original = Object.fromEntries(Object.keys(mocks).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  try {
+    for (const [key, value] of Object.entries(mocks)) Object.defineProperty(globalThis, key, { value, configurable: true });
+    await import("../import-planner-ui.js");
+    assert.equal(legacyCalls, 1);
+    const get = label => root.all().find(element => element.textContent === label);
+    const input = root.all().find(element => element.type === "file");
+    input.files = [file(JSON.stringify(backup([rabbit("r", "Synthetic rabbit")])), "synthetic.json")];
+    await input.onchange();
+    assert.equal(calls.length, 0);
+    assert.ok(get("deferred · rabbit · Synthetic rabbit"));
+    await get("Compare with cloud records").onclick();
+    assert.equal(calls.length, 3);
+    assert.ok(calls.every(([url, init]) => init.method === "GET" && !url.includes("Synthetic")));
+    assert.ok(get("create · rabbit · Synthetic rabbit"));
+    get("Download preview report").onclick();
+    const report = JSON.parse(await reportBlob.text());
+    assert.equal(report.mode, "read-only preview");
+    assert.equal(report.counts.rabbit, 1);
+    assert.equal(report.destination.rabbitryId, "dev-auth-test");
+    assert.ok(root.all().filter(element => element.tag === "button")
+      .every(element => !/^(Import|Apply|Commit|Replace)/.test(element.textContent)));
+  } finally {
+    for (const [key, descriptor] of Object.entries(original)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});

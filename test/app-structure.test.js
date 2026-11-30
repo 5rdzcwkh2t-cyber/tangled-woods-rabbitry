@@ -19,6 +19,7 @@ test("application shell contains the critical local-first features", async () =>
   assert.match(html, /<script src="versioned-litter-cloud-client\.js"><\/script>/);
   assert.match(html, /<script src="cloud-litter-source\.js"><\/script>/);
   assert.match(html, /<script src="cloud-litter-source\.js"><\/script>\s*<script src="cloud-dashboard\.js"><\/script>/);
+  assert.match(html, /<script type="module" src="import-planner-ui\.js"><\/script>/);
   assert.ok(
     html.indexOf('<script src="rabbit-management-controller.js"></script>') <
       html.indexOf('<script src="cloud-rabbit-source.js"></script>'),
@@ -91,7 +92,10 @@ test("service worker caches the application shell", async () => {
     assert.ok(worker.includes(`'${asset}'`), `service worker does not cache ${asset}`);
   }
   assert.match(worker, /pathname\.startsWith\('\/api\/'\)/);
-  assert.match(worker, /v4e7a-cloud-dashboard-kit-totals/);
+  assert.match(worker, /v4e8b-read-only-import-planner/);
+  for (const asset of ["import-planner.js", "import-planner-ui.js", "rabbit-typed-id.js", "rabbit-record-contract.js", "breeding-litter-contracts.js"]) {
+    assert.ok(worker.includes(`'./${asset}'`));
+  }
   assert.ok(worker.includes("'./cloud-dashboard.js'"));
 });
 
